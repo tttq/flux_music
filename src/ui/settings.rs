@@ -1,0 +1,389 @@
+//! System settings page.
+
+use std::str::FromStr;
+
+use serde::Deserialize;
+use topcoat::{
+    context::{context, Cx},
+    router::{
+        content::{Form, Html},
+        error::{see_other, SeeOther},
+        query_params, route,
+    },
+    Result,
+};
+
+use crate::{
+    app::AppState,
+    core::Quality,
+    ui::{home::today_completed, render},
+};
+
+fn app(cx: &Cx) -> AppState {
+    context::<AppState>(cx).clone()
+}
+
+#[query_params(error = bad_request)]
+#[derive(Debug, Default)]
+pub struct SettingsQuery {
+    pub msg: Option<String>,
+    pub err: Option<String>,
+}
+
+fn yes_no(name: &str, value: bool) -> String {
+    format!(
+        r#"<select name="{name}"><option value="true"{}>开启</option><option value="false"{}>关闭</option></select>"#,
+        if value { " selected" } else { "" },
+        if value { "" } else { " selected" },
+        name = render::attr(name)
+    )
+}
+
+#[route(GET "/settings")]
+pub async fn page(cx: &Cx) -> Result<Html<String>> {
+    let state = app(cx);
+    let query = query_params::<SettingsQuery>(cx)?;
+    let stats = state.engine.stats().await.unwrap_or_default();
+    let today = today_completed(&state).await;
+    let cfg = state.config.snapshot();
+    let config_path = state.config.config_path().display().to_string();
+    let resolved = state.config.resolved_paths().ok();
+
+    let body = format!(
+        r#"<div class="page-head">
+  <div><span class="eyebrow"><span class="eyebrow-dot"></span>实例配置</span><h1>系统设置</h1><p>配置文件：<span class="mono">{config_path}</span>。保存后立即写入 TOML 并热加载可热更的配置。</p></div>
+</div>
+{flash}
+<form method="post" action="/settings">
+<div class="grid cols-2">
+  <div class="card">
+    <h2>基础设置</h2><p class="sub">监听地址、时区与日志。</p>
+    <div class="form-grid">
+      <div><label class="field">监听地址</label><input type="text" name="bind_address" value="{bind}" required></div>
+      <div><label class="field">时区</label><input type="text" name="timezone" value="{timezone}"></div>
+      <div><label class="field">日志级别</label><input type="text" name="log_level" value="{log_level}" placeholder="info / debug"></div>
+      <div><label class="field">加密密钥</label><input type="password" name="encrypt_key" value="{encrypt_key}"></div>
+    </div>
+  </div>
+  <div class="card">
+    <h2>下载与命名</h2><p class="sub">并发、限速与目录模板。</p>
+    <div class="form-grid">
+      <div><label class="field">并发任务数</label><input type="number" name="max_concurrent" min="1" max="32" value="{max_concurrent}"></div>
+      <div><label class="field">默认音质</label><select name="default_quality">{quality_options}</select></div>
+      <div><label class="field">单任务限速 KB/s（0 不限）</label><input type="number" name="max_speed_per_task" min="0" value="{max_speed_per_task}"></div>
+      <div><label class="field">全局限速 KB/s（0 不限）</label><input type="number" name="global_speed_limit" min="0" value="{global_speed_limit}"></div>
+      <div><label class="field">失败重试次数</label><input type="number" name="max_retries" min="0" max="10" value="{max_retries}"></div>
+      <div><label class="field">归档容量上限 MB（0 不限）</label><input type="number" name="archive_max_mb" min="0" value="{archive_max_mb}"></div>
+      <div class="full"><label class="field">目录模板</label><input type="text" name="directory_template" value="{directory_template}"></div>
+      <div class="full"><label class="field">文件名模板</label><input type="text" name="filename_template" value="{filename_template}"></div>
+    </div>
+    <div class="form-grid" style="margin-top:12px">
+      <div><label class="field">允许音质降级</label>{allow_downgrade_select}</div>
+      <div><label class="field">跳过已存在文件</label>{skip_existing_select}</div>
+      <div><label class="field">校验下载完整性</label>{verify_downloads_select}</div>
+      <div><label class="field">清理非法字符</label>{sanitize_filename_select}</div>
+    </div>
+  </div>
+</div>
+
+<div class="card section">
+  <h2>路径</h2><p class="sub">支持相对路径与 <span class="mono">${{ENV}}</span> 变量；相对路径基于配置文件所在目录。</p>
+  <div class="form-grid">
+    <div><label class="field">下载根目录</label><input type="text" name="download_root" value="{download_root}"></div>
+    <div><label class="field">临时目录</label><input type="text" name="temp_dir" value="{temp_dir}"></div>
+    <div><label class="field">数据目录</label><input type="text" name="data_dir" value="{data_dir}"></div>
+    <div><label class="field">数据库文件</label><input type="text" name="database_path" value="{database_path}"></div>
+    <div><label class="field">音源缓存目录</label><input type="text" name="source_cache_dir" value="{source_cache_dir}"></div>
+    <div><label class="field">日志目录</label><input type="text" name="log_dir" value="{log_dir}"></div>
+  </div>
+  <div class="muted small" style="margin-top:10px">实际解析：下载 <span class="mono">{resolved_download}</span> · 数据库 <span class="mono">{resolved_db}</span></div>
+  <div class="actions" style="margin-top:14px"><button class="btn" type="submit" formaction="/settings/reset-paths" formmethod="post" onclick="return confirm('将下载、临时、数据、缓存与日志路径恢复为默认值？')">恢复默认路径</button></div>
+</div>
+
+<div class="grid cols-2 section">
+  <div class="card">
+    <h2>音源仓库与健康测试</h2><p class="sub">pdone/lx-music-source 同步策略。</p>
+    <div class="form-grid">
+      <div class="full"><label class="field">仓库地址</label><input type="text" name="repo_url" value="{repo_url}"></div>
+      <div><label class="field">更新 Cron</label><input type="text" name="update_cron" value="{update_cron}"></div>
+      <div><label class="field">保留历史版本</label><input type="number" name="keep_versions" min="1" max="50" value="{keep_versions}"></div>
+      <div><label class="field">测试超时（秒）</label><input type="number" name="test_timeout_secs" min="5" max="120" value="{test_timeout_secs}"></div>
+      <div><label class="field">最少搜索结果数</label><input type="number" name="min_search_results" min="1" max="50" value="{min_search_results}"></div>
+      <div><label class="field">连续失败暂停阈值</label><input type="number" name="max_consecutive_failures" min="1" max="20" value="{max_consecutive_failures}"></div>
+    </div>
+    <div class="form-grid" style="margin-top:12px">
+      <div><label class="field">自动更新音源</label>{auto_update_select}</div>
+      <div><label class="field">失败自动回滚</label>{auto_rollback_select}</div>
+    </div>
+  </div>
+  <div class="card">
+    <h2>网络</h2><p class="sub">代理、超时与请求节流。</p>
+    <div class="form-grid">
+      <div class="full"><label class="field">代理地址</label><input type="text" name="proxy" value="{proxy}" placeholder="http://127.0.0.1:7890"></div>
+      <div><label class="field">请求超时（秒）</label><input type="number" name="request_timeout" min="1" max="300" value="{request_timeout}"></div>
+      <div><label class="field">最小请求间隔（秒）</label><input type="number" step="0.1" name="min_request_interval" min="0" max="30" value="{min_request_interval}"></div>
+    </div>
+  </div>
+</div>
+
+<div class="actions" style="margin-top:20px">
+  <button class="btn primary">保存设置</button>
+  <span class="muted small">修改监听地址、数据库路径、日志级别或加密密钥后需要重启服务。</span>
+</div>
+</form>"#,
+        config_path = render::esc(&config_path),
+        flash = render::flash(query.msg.as_deref(), query.err.as_deref()),
+        bind = render::attr(&cfg.basic.bind_address),
+        timezone = render::attr(&cfg.basic.timezone),
+        log_level = render::attr(&cfg.basic.log_level),
+        encrypt_key = render::attr(&cfg.basic.encrypt_key),
+        max_concurrent = cfg.download.max_concurrent,
+        quality_options = render::quality_options(cfg.download.default_quality),
+        max_speed_per_task = cfg.download.max_speed_per_task,
+        global_speed_limit = cfg.download.global_speed_limit,
+        max_retries = cfg.download.max_retries,
+        archive_max_mb = cfg.download.archive_max_mb,
+        directory_template = render::attr(&cfg.naming.directory_template),
+        filename_template = render::attr(&cfg.naming.filename_template),
+        allow_downgrade_select = yes_no("allow_downgrade", cfg.download.allow_downgrade),
+        skip_existing_select = yes_no("skip_existing", cfg.download.skip_existing),
+        verify_downloads_select = yes_no("verify_downloads", cfg.download.verify_downloads),
+        sanitize_filename_select = yes_no("sanitize_filename", cfg.naming.sanitize_filename),
+        download_root = render::attr(&cfg.paths.download_root),
+        temp_dir = render::attr(&cfg.paths.temp_dir),
+        data_dir = render::attr(&cfg.paths.data_dir),
+        database_path = render::attr(&cfg.paths.database_path),
+        source_cache_dir = render::attr(&cfg.paths.source_cache_dir),
+        log_dir = render::attr(&cfg.paths.log_dir),
+        resolved_download = render::esc(
+            &resolved
+                .as_ref()
+                .map(|paths| paths.download_root.to_string_lossy().to_string())
+                .unwrap_or_else(|| "—".to_string())
+        ),
+        resolved_db = render::esc(
+            &resolved
+                .as_ref()
+                .map(|paths| paths.database_path.to_string_lossy().to_string())
+                .unwrap_or_else(|| "—".to_string())
+        ),
+        repo_url = render::attr(&cfg.source_repo.repo_url),
+        update_cron = render::attr(&cfg.source_repo.update_cron),
+        keep_versions = cfg.source_repo.keep_versions,
+        test_timeout_secs = cfg.source_repo.test_timeout_secs,
+        min_search_results = cfg.source_repo.min_search_results,
+        max_consecutive_failures = cfg.source_repo.max_consecutive_failures,
+        auto_update_select = yes_no("auto_update", cfg.source_repo.auto_update),
+        auto_rollback_select = yes_no("auto_rollback", cfg.source_repo.auto_rollback),
+        proxy = render::attr(&cfg.network.proxy),
+        request_timeout = cfg.network.request_timeout,
+        min_request_interval = cfg.network.min_request_interval,
+    );
+
+    Ok(Html(render::shell(
+        &state,
+        &stats,
+        today,
+        "系统设置",
+        "/settings",
+        &body,
+    )))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct SettingsForm {
+    pub bind_address: Option<String>,
+    pub timezone: Option<String>,
+    pub log_level: Option<String>,
+    pub encrypt_key: Option<String>,
+    pub max_concurrent: Option<u32>,
+    pub max_speed_per_task: Option<u64>,
+    pub global_speed_limit: Option<u64>,
+    pub default_quality: Option<String>,
+    pub max_retries: Option<u32>,
+    pub archive_max_mb: Option<u64>,
+    pub directory_template: Option<String>,
+    pub filename_template: Option<String>,
+    pub allow_downgrade: Option<String>,
+    pub skip_existing: Option<String>,
+    pub verify_downloads: Option<String>,
+    pub sanitize_filename: Option<String>,
+    pub download_root: Option<String>,
+    pub temp_dir: Option<String>,
+    pub data_dir: Option<String>,
+    pub database_path: Option<String>,
+    pub source_cache_dir: Option<String>,
+    pub log_dir: Option<String>,
+    pub repo_url: Option<String>,
+    pub update_cron: Option<String>,
+    pub keep_versions: Option<u32>,
+    pub test_timeout_secs: Option<u64>,
+    pub min_search_results: Option<usize>,
+    pub max_consecutive_failures: Option<u32>,
+    pub auto_update: Option<String>,
+    pub auto_rollback: Option<String>,
+    pub proxy: Option<String>,
+    pub request_timeout: Option<u64>,
+    pub min_request_interval: Option<f64>,
+}
+
+fn flag(value: &Option<String>) -> Option<bool> {
+    value.as_deref().map(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "true" | "1" | "on" | "yes"
+        )
+    })
+}
+
+#[route(POST "/settings")]
+pub async fn save(cx: &Cx, Form(form): Form<SettingsForm>) -> Result<SeeOther> {
+    let state = app(cx);
+    let mut cfg = state.config.snapshot();
+
+    if let Some(value) = form.bind_address.filter(|value| !value.trim().is_empty()) {
+        cfg.basic.bind_address = value.trim().to_string();
+    }
+    if let Some(value) = form.timezone.filter(|value| !value.trim().is_empty()) {
+        cfg.basic.timezone = value.trim().to_string();
+    }
+    if let Some(value) = form.log_level.filter(|value| !value.trim().is_empty()) {
+        cfg.basic.log_level = value.trim().to_string();
+    }
+    if let Some(value) = form.encrypt_key.filter(|value| !value.trim().is_empty()) {
+        cfg.basic.encrypt_key = value;
+    }
+    if let Some(value) = form.max_concurrent {
+        cfg.download.max_concurrent = value.clamp(1, 64);
+    }
+    if let Some(value) = form.max_speed_per_task {
+        cfg.download.max_speed_per_task = value;
+    }
+    if let Some(value) = form.global_speed_limit {
+        cfg.download.global_speed_limit = value;
+    }
+    if let Some(value) = form.default_quality.as_deref() {
+        if let Ok(quality) = Quality::from_str(value) {
+            cfg.download.default_quality = quality;
+        }
+    }
+    if let Some(value) = form.max_retries {
+        cfg.download.max_retries = value.min(20);
+    }
+    if let Some(value) = form.archive_max_mb {
+        cfg.download.archive_max_mb = value;
+    }
+    if let Some(value) = flag(&form.allow_downgrade) {
+        cfg.download.allow_downgrade = value;
+    }
+    if let Some(value) = flag(&form.skip_existing) {
+        cfg.download.skip_existing = value;
+    }
+    if let Some(value) = flag(&form.verify_downloads) {
+        cfg.download.verify_downloads = value;
+    }
+    if let Some(value) = flag(&form.sanitize_filename) {
+        cfg.naming.sanitize_filename = value;
+    }
+    if let Some(value) = form.directory_template {
+        cfg.naming.directory_template = value;
+    }
+    if let Some(value) = form.filename_template {
+        cfg.naming.filename_template = value;
+    }
+    if let Some(value) = form.download_root.filter(|value| !value.trim().is_empty()) {
+        cfg.paths.download_root = value.trim().to_string();
+    }
+    if let Some(value) = form.temp_dir.filter(|value| !value.trim().is_empty()) {
+        cfg.paths.temp_dir = value.trim().to_string();
+    }
+    if let Some(value) = form.data_dir.filter(|value| !value.trim().is_empty()) {
+        cfg.paths.data_dir = value.trim().to_string();
+    }
+    if let Some(value) = form.database_path.filter(|value| !value.trim().is_empty()) {
+        cfg.paths.database_path = value.trim().to_string();
+    }
+    if let Some(value) = form
+        .source_cache_dir
+        .filter(|value| !value.trim().is_empty())
+    {
+        cfg.paths.source_cache_dir = value.trim().to_string();
+    }
+    if let Some(value) = form.log_dir.filter(|value| !value.trim().is_empty()) {
+        cfg.paths.log_dir = value.trim().to_string();
+    }
+    if let Some(value) = form.repo_url.filter(|value| !value.trim().is_empty()) {
+        cfg.source_repo.repo_url = value.trim().to_string();
+    }
+    if let Some(value) = form.update_cron.filter(|value| !value.trim().is_empty()) {
+        if crate::scheduler::cron_utils::validate_cron(&value).is_err() {
+            return Ok(see_other(format!(
+                "/settings?err={}",
+                crate::providers::encode_query("音源更新 Cron 表达式无效")
+            )));
+        }
+        cfg.source_repo.update_cron = value.trim().to_string();
+    }
+    if let Some(value) = form.keep_versions {
+        cfg.source_repo.keep_versions = value.clamp(1, 100);
+    }
+    if let Some(value) = form.test_timeout_secs {
+        cfg.source_repo.test_timeout_secs = value.clamp(5, 300);
+    }
+    if let Some(value) = form.min_search_results {
+        cfg.source_repo.min_search_results = value.clamp(1, 100);
+    }
+    if let Some(value) = form.max_consecutive_failures {
+        cfg.source_repo.max_consecutive_failures = value.clamp(1, 50);
+    }
+    if let Some(value) = flag(&form.auto_update) {
+        cfg.source_repo.auto_update = value;
+    }
+    if let Some(value) = flag(&form.auto_rollback) {
+        cfg.source_repo.auto_rollback = value;
+    }
+    if let Some(value) = form.proxy {
+        cfg.network.proxy = value.trim().to_string();
+    }
+    if let Some(value) = form.request_timeout {
+        cfg.network.request_timeout = value.clamp(1, 300);
+    }
+    if let Some(value) = form.min_request_interval {
+        cfg.network.min_request_interval = value.clamp(0.0, 60.0);
+    }
+
+    match state.config.replace(cfg) {
+        Ok(notes) => {
+            if let Err(error) = state.cron.reload().await {
+                tracing::warn!(%error, "重新加载定时任务失败");
+            }
+            let mut message = "设置已保存".to_string();
+            if !notes.is_empty() {
+                message.push('；');
+                message.push_str(&notes.join("；"));
+            }
+            Ok(see_other(format!(
+                "/settings?msg={}",
+                crate::providers::encode_query(&message)
+            )))
+        }
+        Err(error) => Ok(see_other(format!(
+            "/settings?err={}",
+            crate::providers::encode_query(&error.user_message())
+        ))),
+    }
+}
+
+#[route(POST "/settings/reset-paths")]
+pub async fn reset_paths(cx: &Cx) -> Result<SeeOther> {
+    let state = app(cx);
+    let mut cfg = state.config.snapshot();
+    cfg.paths = crate::config::app_config::AppConfig::default().paths;
+    match state.config.replace(cfg) {
+        Ok(_) => Ok(see_other("/settings?msg=路径已恢复默认值，重启后完全生效")),
+        Err(error) => Ok(see_other(format!(
+            "/settings?err={}",
+            crate::providers::encode_query(&error.user_message())
+        ))),
+    }
+}

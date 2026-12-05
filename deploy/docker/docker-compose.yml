@@ -1,0 +1,26 @@
+services:
+  music-downloader:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    image: flux-music:1.0.0
+    container_name: flux-music
+    restart: unless-stopped
+    ports:
+      - "3080:3080"
+    environment:
+      MUSIC_DL_BIND_ADDRESS: 0.0.0.0:3080
+      MUSIC_DL_DATA_DIR: /data
+      MUSIC_DL_DOWNLOAD_ROOT: /music
+      TZ: Asia/Shanghai
+    volumes:
+      # 配置、数据库、日志、音源缓存
+      - ./data:/data
+      # 音乐库：可改成 NAS 上的真实媒体库目录
+      - ${MUSIC_LIBRARY:-./music}:/music
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3080/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

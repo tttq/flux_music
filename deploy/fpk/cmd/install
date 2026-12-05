@@ -1,0 +1,25 @@
+#!/bin/sh
+# fnOS FPK install hook: create the writable application data layout.
+set -eu
+
+DATA_DIR="${APP_DATA_DIR:-/data}"
+mkdir -p "$DATA_DIR/config" "$DATA_DIR/logs" "$DATA_DIR/sources" "$DATA_DIR/downloads"
+
+if [ ! -f "$DATA_DIR/config/config.toml" ]; then
+  cat > "$DATA_DIR/config/config.toml" <<'EOF'
+[basic]
+bind_address = "0.0.0.0:3080"
+timezone = "Asia/Shanghai"
+log_level = "info"
+
+[paths]
+download_root = "/data/downloads"
+temp_dir = "/data/downloads/.temp"
+data_dir = "/data"
+database_path = "/data/music.db"
+source_cache_dir = "/data/sources"
+log_dir = "/data/logs"
+EOF
+fi
+
+echo "music-downloader installed; data directory: $DATA_DIR"

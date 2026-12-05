@@ -1,0 +1,1665 @@
+//! Shared HTML rendering helpers for the Topcoat SSR pages.
+
+use crate::{
+    app::AppState,
+    core::{DownloadStatus, MusicPlatform, Quality, TaskStats},
+};
+
+pub fn esc(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+pub fn attr(value: &str) -> String {
+    esc(value)
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{} {}", bytes, UNITS[unit])
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+pub fn format_speed(bytes_per_second: u64) -> String {
+    format!("{}/s", format_bytes(bytes_per_second))
+}
+
+pub fn format_time(value: &chrono::DateTime<chrono::Local>) -> String {
+    value.format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+pub fn format_opt_time(value: Option<chrono::DateTime<chrono::Local>>) -> String {
+    value
+        .map(|time| format_time(&time))
+        .unwrap_or_else(|| "—".to_string())
+}
+
+pub fn quality_options(selected: Quality) -> String {
+    Quality::all()
+        .into_iter()
+        .map(|quality| {
+            format!(
+                r#"<option value="{}"{}>{}</option>"#,
+                quality.key(),
+                if quality == selected { " selected" } else { "" },
+                quality.label()
+            )
+        })
+        .collect()
+}
+
+pub fn platform_options(selected: MusicPlatform) -> String {
+    [
+        MusicPlatform::Netease,
+        MusicPlatform::QQMusic,
+        MusicPlatform::Lx,
+    ]
+    .into_iter()
+    .map(|platform| {
+        format!(
+            r#"<option value="{}"{}>{}</option>"#,
+            platform.key(),
+            if platform == selected {
+                " selected"
+            } else {
+                ""
+            },
+            platform.label()
+        )
+    })
+    .collect()
+}
+
+pub fn status_badge(status: &DownloadStatus) -> String {
+    let class = match status {
+        DownloadStatus::Completed { .. } => "ok",
+        DownloadStatus::Failed { .. } => "bad",
+        DownloadStatus::Downloading { .. }
+        | DownloadStatus::Resolving
+        | DownloadStatus::WritingTag => "busy",
+        DownloadStatus::Skipped => "muted",
+        DownloadStatus::Cancelled | DownloadStatus::Paused => "warn",
+        DownloadStatus::Pending => "idle",
+    };
+    format!(
+        r#"<span class="badge {}">{}</span>"#,
+        class,
+        esc(status.label())
+    )
+}
+
+pub fn progress_bar(status: &DownloadStatus) -> String {
+    let percent = status.progress_percent().clamp(0.0, 100.0);
+    let detail = match status {
+        DownloadStatus::Downloading {
+            speed_bps,
+            downloaded,
+            ..
+        } => format!(
+            "{} · {}",
+            format_speed(*speed_bps),
+            format_bytes(*downloaded)
+        ),
+        DownloadStatus::Completed { size, .. } => format_bytes(*size),
+        DownloadStatus::Failed { reason } => reason.chars().take(80).collect(),
+        _ => String::new(),
+    };
+    format!(
+        r#"<div class="progress"><div class="progress-track"><div class="progress-fill" style="width:{percent:.1}%"></div></div><span class="progress-text">{}</span></div>"#,
+        esc(&detail)
+    )
+}
+
+pub fn flash(message: Option<&str>, error: Option<&str>) -> String {
+    let mut html = String::new();
+    if let Some(message) = message.filter(|value| !value.trim().is_empty()) {
+        html.push_str(&format!(
+            r#"<div class="alert success">{}</div>"#,
+            esc(message)
+        ));
+    }
+    if let Some(error) = error.filter(|value| !value.trim().is_empty()) {
+        html.push_str(&format!(r#"<div class="alert error">{}</div>"#, esc(error)));
+    }
+    html
+}
+
+pub fn empty_state(title: &str, hint: &str) -> String {
+    format!(
+        r#"<div class="empty"><div class="empty-icon">♪</div><p class="empty-title">{}</p><p class="empty-hint">{}</p></div>"#,
+        esc(title),
+        esc(hint)
+    )
+}
+
+fn nav_icon(name: &str) -> String {
+    let paths = match name {
+        "home" => {
+            r#"<path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M9 22V12h6v10"/>"#
+        }
+        "download" => {
+            r#"<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/>"#
+        }
+        "calendar" => {
+            r#"<path d="M8 2v4"/><path d="M16 2v4"/><rect width="18" height="18" x="3" y="4" rx="3"/><path d="M3 10h18"/><path d="M12 14v4"/><path d="M10 16h4"/>"#
+        }
+        "music" => {
+            r#"<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>"#
+        }
+        "playlist" => {
+            r#"<path d="M4 6h11"/><path d="M4 12h11"/><path d="M4 18h7"/><path d="M18 9v8"/><circle cx="18" cy="19" r="2"/>"#
+        }
+        "user" => {
+            r#"<path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>"#
+        }
+        _ => {
+            r#"<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.6 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.6a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>"#
+        }
+    };
+    format!(
+        r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">{paths}</svg>"#
+    )
+}
+
+const THEME_INIT: &str = r#"
+try {
+  var savedTheme = localStorage.getItem('flux-theme');
+  if (savedTheme === 'dark' || savedTheme === 'light') {
+    document.documentElement.dataset.theme = savedTheme;
+  }
+} catch (e) {}
+"#;
+
+const APP_SCRIPT: &str = r#"
+(function () {
+  var root = document.documentElement;
+  function setTheme(theme) {
+    root.dataset.theme = theme;
+    try { localStorage.setItem('flux-theme', theme); } catch (e) {}
+    var button = document.getElementById('theme-toggle');
+    if (button) {
+      button.setAttribute('aria-label', theme === 'dark' ? '切换到浅色模式' : '切换到深色模式');
+    }
+  }
+  window.toggleTheme = function () {
+    setTheme(root.dataset.theme === 'dark' ? 'light' : 'dark');
+  };
+  var initialTheme = root.dataset.theme === 'dark' ? 'dark' : 'light';
+  var initialButton = document.getElementById('theme-toggle');
+  if (initialButton) {
+    initialButton.setAttribute('aria-label', initialTheme === 'dark' ? '切换到浅色模式' : '切换到深色模式');
+  }
+  window.toggleNav = function (open) {
+    document.body.classList.toggle('nav-open', !!open);
+  };
+  window.loadCsvFile = function (input, targetId) {
+    var file = input.files && input.files[0];
+    var target = document.getElementById(targetId);
+    if (!file || !target) return;
+    if (file.size > 2 * 1024 * 1024) {
+      alert('CSV 不能超过 2 MB');
+      input.value = '';
+      return;
+    }
+    var reader = new FileReader();
+    reader.onload = function () { target.value = String(reader.result || ''); };
+    reader.readAsText(file);
+  };
+  function sourceEscape(value) {
+    var holder = document.createElement('div');
+    holder.textContent = String(value == null ? '' : value);
+    return holder.innerHTML;
+  }
+  window.loadSourceFile = function (input) {
+    var file = input.files && input.files[0];
+    var target = document.getElementById('source-script');
+    var nameInput = document.getElementById('source-file-name');
+    var idInput = document.getElementById('source-id');
+    if (!file || !target) return;
+    if (file.size > 2 * 1024 * 1024) {
+      alert('音源脚本不能超过 2 MB');
+      input.value = '';
+      return;
+    }
+    var reader = new FileReader();
+    reader.onload = function () {
+      target.value = String(reader.result || '');
+      if (nameInput) nameInput.value = file.name;
+      if (idInput) idInput.value = '';
+      window.previewSourceScript();
+    };
+    reader.onerror = function () { alert('读取音源文件失败'); };
+    reader.readAsText(file);
+  };
+  var sourcePreviewTimer = null;
+  window.scheduleSourcePreview = function () {
+    clearTimeout(sourcePreviewTimer);
+    sourcePreviewTimer = setTimeout(window.previewSourceScript, 900);
+  };
+  window.previewSourceScript = function () {
+    var scriptInput = document.getElementById('source-script');
+    var preview = document.getElementById('source-preview');
+    if (!scriptInput || !preview) return;
+    var script = scriptInput.value || '';
+    if (!script.trim()) {
+      preview.innerHTML = '<span class="muted small">脚本为空，暂无可解析信息。</span>';
+      return;
+    }
+    preview.innerHTML = '<span class="muted small">正在解析脚本信息…</span>';
+    var nameInput = document.getElementById('source-file-name');
+    var body = new URLSearchParams();
+    body.set('script', script);
+    body.set('file_name', nameInput ? nameInput.value : '');
+    fetch('/sources/preview', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+      body: body.toString()
+    }).then(function (response) {
+      return response.json();
+    }).then(function (data) {
+      if (!data || !data.ok) {
+        preview.innerHTML = '<span class="badge bad">解析失败</span> <span class="small">' + sourceEscape(data && data.error ? data.error : '无法解析该脚本') + '</span>';
+        return;
+      }
+      var idInput = document.getElementById('source-id');
+      if (idInput && !idInput.value.trim()) idInput.value = data.id || '';
+      var qualities = (data.qualities || []).map(function (item) {
+        return '<span class="badge ok">' + sourceEscape(item) + '</span>';
+      }).join(' ') || '<span class="badge muted">未检测到</span>';
+      var description = data.description ? '<dt>描述</dt><dd>' + sourceEscape(data.description) + '</dd>' : '';
+      preview.innerHTML = '<div class="source-preview-head"><strong>已识别脚本</strong><span class="badge ok">可导入</span></div>' +
+        '<dl class="kv compact">' +
+        '<dt>名称</dt><dd>' + sourceEscape(data.name || data.id) + '</dd>' +
+        '<dt>版本</dt><dd class="mono">' + sourceEscape(data.version || '0.0.0') + '</dd>' +
+        '<dt>作者</dt><dd>' + sourceEscape(data.author || '未知作者') + '</dd>' +
+        '<dt>音质</dt><dd>' + qualities + '</dd>' +
+        '<dt>音源 ID</dt><dd class="mono">' + sourceEscape(data.id) + '</dd>' +
+        '<dt>脚本规模</dt><dd class="small">' + sourceEscape(String(data.lines || 0)) + ' 行 · ' + (Number(data.bytes || 0) / 1024).toFixed(1) + ' KB</dd>' +
+        description +
+        '</dl>';
+    }).catch(function () {
+      preview.innerHTML = '<span class="badge bad">解析失败</span> <span class="small">请求未完成，请稍后重试。</span>';
+    });
+  };
+  document.addEventListener('keydown', function (event) {
+    if (event.key === 'Escape') window.toggleNav(false);
+  });
+  document.addEventListener('click', function (event) {
+    if (event.target.closest && event.target.closest('.sidebar a')) window.toggleNav(false);
+  });
+
+  window.toggleTrackSelection = function (checked) {
+    document.querySelectorAll('.track-check').forEach(function (box) { box.checked = !!checked; });
+    window.updateSelectedCount();
+  };
+  window.updateSelectedCount = function () {
+    var count = document.querySelectorAll('.track-check:checked').length;
+    var label = document.getElementById('selected-track-count');
+    if (label) label.textContent = String(count);
+    var master = document.getElementById('track-select-all');
+    var all = document.querySelectorAll('.track-check');
+    if (master) {
+      master.checked = all.length > 0 && count === all.length;
+      master.indeterminate = count > 0 && count < all.length;
+    }
+  };
+  window.downloadSelectedTracks = function () {
+    var indices = Array.prototype.map.call(
+      document.querySelectorAll('.track-check:checked'),
+      function (box) { return box.value; }
+    );
+    if (!indices.length) { alert('请先勾选要下载的歌曲'); return; }
+    var field = document.getElementById('selected-indices');
+    var form = document.getElementById('download-selected-form');
+    if (!field || !form) return;
+    field.value = indices.join(',');
+    form.submit();
+  };
+  window.downloadSingleTrack = function (index) {
+    var field = document.getElementById('selected-indices');
+    var form = document.getElementById('download-selected-form');
+    if (!field || !form) return;
+    field.value = String(index);
+    form.submit();
+  };
+  window.buildMatrixTargets = function () {
+    var values = Array.prototype.map.call(
+      document.querySelectorAll('.matrix-target:checked'),
+      function (box) { return box.value; }
+    );
+    var platform = document.getElementById('matrix-custom-platform');
+    var keyword = document.getElementById('matrix-custom-keyword');
+    if (platform && keyword && keyword.value.trim()) {
+      values.push(platform.value + '|' + keyword.value.trim());
+    }
+    if (!values.length) { alert('请至少选择一个测试目标歌曲'); return false; }
+    var field = document.getElementById('matrix-targets');
+    if (field) field.value = values.join('\n');
+    return true;
+  };
+})();
+"#;
+
+const PLAYER_SCRIPT: &str = r#"
+(function () {
+  var audio = document.getElementById('audio-player-audio');
+  if (!audio) return;
+  var player = document.getElementById('audio-player');
+  var cover = document.getElementById('player-cover');
+  var title = document.getElementById('player-title');
+  var artist = document.getElementById('player-artist');
+  var toggle = document.getElementById('player-toggle');
+  var seek = document.getElementById('player-seek');
+  var current = document.getElementById('player-current');
+  var duration = document.getElementById('player-duration');
+  var volume = document.getElementById('player-volume');
+  var queue = [];
+  var currentIndex = -1;
+  var loadToken = 0;
+  var seeking = false;
+
+  function fmt(value) {
+    if (!isFinite(value) || value < 0) value = 0;
+    var total = Math.floor(value);
+    var minutes = Math.floor(total / 60);
+    var seconds = total % 60;
+    return minutes + ':' + (seconds < 10 ? '0' : '') + seconds;
+  }
+
+  function setPlaying(playing) {
+    toggle.textContent = playing ? '⏸' : '▶';
+    toggle.setAttribute('aria-label', playing ? '暂停' : '播放');
+  }
+
+  function setCover(url) {
+    if (url) {
+      cover.style.backgroundImage = 'url("' + url.replace(/"/g, '\\"') + '")';
+      cover.textContent = '';
+      cover.classList.add('has-image');
+    } else {
+      cover.style.backgroundImage = '';
+      cover.textContent = '♪';
+      cover.classList.remove('has-image');
+    }
+  }
+
+  function show(item, response) {
+    player.hidden = false;
+    document.body.classList.add('player-open');
+    title.textContent = response.title || item.title || '未知歌曲';
+    artist.textContent = (response.artist || item.artist || '未知艺术家') + (response.quality_label ? ' · ' + response.quality_label : '');
+    setCover(response.cover_url || item.cover);
+    duration.textContent = fmt(response.duration_secs || item.duration);
+  }
+
+  function collect(table) {
+    return Array.prototype.map.call(table.querySelectorAll('.track-play'), function (button) {
+      var row = button.closest('tr');
+      var rawTrack = row ? row.getAttribute('data-track') : '';
+      var track = null;
+      if (rawTrack) { try { track = JSON.parse(rawTrack); } catch (error) { track = null; } }
+      return {
+        playlistId: table.getAttribute('data-playlist-id'),
+        index: Number(button.getAttribute('data-index')),
+        track: track,
+        title: row ? (row.getAttribute('data-title') || '') : '',
+        artist: row ? (row.getAttribute('data-artist') || '') : '',
+        cover: row ? (row.getAttribute('data-cover') || '') : '',
+        duration: row ? Number(row.getAttribute('data-duration') || 0) : 0
+      };
+    });
+  }
+
+  async function playAt(index) {
+    if (index < 0 || index >= queue.length) return;
+    var item = queue[index];
+    currentIndex = index;
+    var token = ++loadToken;
+    player.hidden = false;
+    document.body.classList.add('player-open');
+    title.textContent = item.title || '正在解析…';
+    artist.textContent = (item.artist || '') + ' · 正在获取播放地址';
+    setCover(item.cover);
+    player.classList.add('loading');
+    try {
+      var body = item.track
+        ? {track: item.track}
+        : {playlist_id: item.playlistId, index: item.index};
+      var response = await fetch('/api/playback', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json', 'Accept': 'application/json'},
+        body: JSON.stringify(body)
+      });
+      var data = await response.json();
+      if (token !== loadToken) return;
+      if (!response.ok || data.error) throw new Error(data.error || '无法获取播放地址');
+      show(item, data);
+      audio.src = data.stream_url;
+      audio.load();
+      try {
+        await audio.play();
+        setPlaying(true);
+      } catch (playError) {
+        if (token !== loadToken) return;
+        setPlaying(false);
+        artist.textContent = (data.artist || item.artist || '') + ' · 点击播放';
+      }
+    } catch (error) {
+      if (token !== loadToken) return;
+      artist.textContent = error && error.message ? error.message : '播放失败';
+      setPlaying(false);
+    } finally {
+      if (token === loadToken) player.classList.remove('loading');
+    }
+  }
+
+  function playTable(table, start) {
+    if (!table) return;
+    queue = collect(table);
+    playAt(start || 0);
+  }
+
+  document.addEventListener('click', function (event) {
+    var button = event.target.closest && event.target.closest('.track-play');
+    if (button) {
+      event.preventDefault();
+      var table = button.closest('[data-playlist-id]');
+      if (!table) return;
+      queue = collect(table);
+      var index = queue.findIndex(function (item) { return item.index === Number(button.getAttribute('data-index')); });
+      playAt(index >= 0 ? index : 0);
+      return;
+    }
+    var playAll = event.target.closest && event.target.closest('[data-play-all]');
+    if (playAll) {
+      event.preventDefault();
+      var target = document.querySelector('[data-playlist-id="' + playAll.getAttribute('data-play-all') + '"]');
+      playTable(target, 0);
+      return;
+    }
+    var direct = event.target.closest && event.target.closest('[data-track-json]');
+    if (direct) {
+      event.preventDefault();
+      var raw = direct.getAttribute('data-track-json');
+      if (!raw) return;
+      var track = null;
+      try { track = JSON.parse(raw); } catch (error) { return; }
+      queue = [{
+        track: track,
+        title: track.title || '',
+        artist: track.artist || '',
+        cover: track.cover_url || '',
+        duration: track.duration_secs || 0
+      }];
+      playAt(0);
+    }
+  });
+
+  toggle.addEventListener('click', function () {
+    if (audio.paused) audio.play().then(function () { setPlaying(true); }).catch(function () {});
+    else { audio.pause(); setPlaying(false); }
+  });
+  document.getElementById('player-prev').addEventListener('click', function () { if (currentIndex > 0) playAt(currentIndex - 1); });
+  document.getElementById('player-next').addEventListener('click', function () { if (currentIndex + 1 < queue.length) playAt(currentIndex + 1); });
+  audio.addEventListener('play', function () { setPlaying(true); });
+  audio.addEventListener('pause', function () { setPlaying(false); });
+  audio.addEventListener('ended', function () { if (currentIndex + 1 < queue.length) playAt(currentIndex + 1); });
+  audio.addEventListener('loadedmetadata', function () {
+    duration.textContent = fmt(audio.duration);
+    seek.max = '1000';
+  });
+  audio.addEventListener('timeupdate', function () {
+    if (!seeking && isFinite(audio.duration) && audio.duration > 0) {
+      seek.value = String(Math.round(audio.currentTime / audio.duration * 1000));
+      current.textContent = fmt(audio.currentTime);
+    }
+  });
+  seek.addEventListener('input', function () {
+    seeking = true;
+    current.textContent = fmt(Number(seek.value) / 1000 * (audio.duration || 0));
+  });
+  seek.addEventListener('change', function () {
+    if (isFinite(audio.duration) && audio.duration > 0) {
+      audio.currentTime = Number(seek.value) / 1000 * audio.duration;
+    }
+    seeking = false;
+  });
+  volume.addEventListener('input', function () {
+    audio.volume = Number(volume.value) / 100;
+    try { localStorage.setItem('flux-volume', volume.value); } catch (e) {}
+  });
+  try {
+    var savedVolume = localStorage.getItem('flux-volume');
+    if (savedVolume !== null) { volume.value = savedVolume; audio.volume = Number(savedVolume) / 100; }
+    else { audio.volume = 0.8; }
+  } catch (e) { audio.volume = 0.8; }
+  document.getElementById('player-close').addEventListener('click', function () {
+    audio.pause();
+    audio.removeAttribute('src');
+    audio.load();
+    player.hidden = true;
+    document.body.classList.remove('player-open');
+  });
+})();
+"#;
+
+const PJAX_SCRIPT: &str = r#"
+(function () {
+  if (window.__fluxPjax) return;
+  window.__fluxPjax = true;
+  var current = document.querySelector('.main .content');
+  if (!current) return;
+
+  function markNav(url) {
+    var path = new URL(url, location.href).pathname;
+    document.querySelectorAll('.nav-item').forEach(function (link) {
+      var href = link.getAttribute('href') || '';
+      link.classList.toggle('active', href === path || (href !== '/' && path.indexOf(href) === 0));
+    });
+  }
+
+  function swap(html, url, push) {
+    var doc = new DOMParser().parseFromString(html, 'text/html');
+    var next = doc.querySelector('.main .content');
+    if (!next) { location.href = url; return; }
+    current.innerHTML = next.innerHTML;
+    var nextTop = doc.querySelector('.topbar .right');
+    var top = document.querySelector('.topbar .right');
+    if (nextTop && top) top.innerHTML = nextTop.innerHTML;
+    if (doc.title) document.title = doc.title;
+    markNav(url);
+    if (push) history.pushState({ fluxPjax: true }, '', url);
+    window.scrollTo(0, 0);
+    current.dispatchEvent(new CustomEvent('flux:pjax', {bubbles: true}));
+  }
+
+  async function navigate(url, push) {
+    document.documentElement.classList.add('pjax-loading');
+    try {
+      var response = await fetch(url, {
+        headers: {'X-Requested-With': 'pjax', 'Accept': 'text/html'},
+        credentials: 'same-origin',
+        cache: 'no-store'
+      });
+      if (!response.ok) throw new Error('HTTP ' + response.status);
+      var html = await response.text();
+      swap(html, url, push);
+    } catch (error) {
+      location.href = url;
+    } finally {
+      document.documentElement.classList.remove('pjax-loading');
+    }
+  }
+
+  document.addEventListener('click', function (event) {
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    var link = event.target.closest && event.target.closest('a[href]');
+    if (!link || link.target && link.target !== '_self' || link.hasAttribute('download')) return;
+    if (link.closest('[data-no-pjax]')) return;
+    var raw = link.getAttribute('href');
+    if (!raw || raw.charAt(0) === '#' || /^(mailto|tel|javascript):/i.test(raw)) return;
+    var url = new URL(link.href, location.href);
+    if (url.origin !== location.origin) return;
+    if (url.pathname.indexOf('/api/') === 0) return;
+    event.preventDefault();
+    navigate(url.pathname + url.search, true);
+  });
+
+  window.addEventListener('popstate', function () {
+    navigate(location.pathname + location.search, false);
+  });
+
+  // In-page refresh used after background jobs finish. A full location.reload
+  // would destroy the <audio> element and interrupt playback.
+  window.fluxPjaxReload = function () {
+    navigate(location.pathname + location.search, false);
+  };
+})();
+"#;
+
+const PROGRESS_SCRIPT: &str = r#"
+(function () {
+  var panel = document.getElementById('sync-progress');
+  if (!panel) return;
+  var reloaded = false;
+  var lastJobs = [];
+  var dismissed = {};
+  try { dismissed = JSON.parse(sessionStorage.getItem('flux-dismissed-jobs') || '{}') || {}; } catch (error) { dismissed = {}; }
+  function saveDismissed() {
+    var cutoff = Date.now() - 60 * 60 * 1000;
+    Object.keys(dismissed).forEach(function (key) {
+      if (!dismissed[key] || dismissed[key] < cutoff) delete dismissed[key];
+    });
+    try { sessionStorage.setItem('flux-dismissed-jobs', JSON.stringify(dismissed)); } catch (error) {}
+  }
+  function esc(value) {
+    return String(value == null ? '' : value).replace(/[&<>"']/g, function (ch) {
+      return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch];
+    });
+  }
+  function status(job) {
+    if (job.status === 'running') return '<span class="dot busy"></span>';
+    if (job.status === 'failed') return '<span class="dot bad"></span>';
+    return '<span class="dot ok"></span>';
+  }
+  function shouldHide(job) {
+    if (dismissed[job.id]) return true;
+    if (job.status !== 'failed' && job.status !== 'completed') return false;
+    if (!job.finished_at) return false;
+    var age = Date.now() - Date.parse(job.finished_at);
+    if (!isFinite(age)) return false;
+    // Failures used to sit on the right forever when a slow refresh kept the
+    // job alive. Hide them quickly; the close button remains for immediate use.
+    return age > (job.status === 'failed' ? 8000 : 5000);
+  }
+  function render(jobs) {
+    lastJobs = jobs;
+    var visible = jobs.filter(function (job) { return !shouldHide(job); });
+    panel.hidden = !visible.length;
+    panel.innerHTML = visible.map(function (job) {
+      return '<div class="sync-job ' + esc(job.status) + '" data-job-id="' + esc(job.id) + '">' +
+        '<div class="sync-job-head">' + status(job) + '<strong>' + esc(job.title) + '</strong>' +
+        '<span class="sync-percent">' + Math.round(job.percent || 0) + '%</span>' +
+        '<button type="button" class="sync-close" aria-label="关闭进度">×</button></div>' +
+        '<div class="sync-track"><div class="sync-fill" style="width:' + Math.max(2, job.percent || 0) + '%"></div></div>' +
+        '<div class="sync-detail">' + esc(job.detail) + '</div></div>';
+    }).join('');
+  }
+  panel.addEventListener('click', function (event) {
+    var button = event.target.closest && event.target.closest('.sync-close');
+    if (!button) return;
+    var card = button.closest('.sync-job');
+    if (!card) return;
+    var id = card.getAttribute('data-job-id');
+    if (!id) return;
+    dismissed[id] = Date.now();
+    saveDismissed();
+    render(lastJobs);
+  });
+  async function tick() {
+    try {
+      var response = await fetch('/api/progress', {headers: {'Accept': 'application/json'}, cache: 'no-store'});
+      var data = await response.json();
+      var jobs = data.jobs || [];
+      render(jobs);
+      jobs.forEach(function (job) {
+        var key = 'progress-reload:' + job.id;
+        if (job.status === 'completed' && job.reload_on_done && !reloaded) {
+          var seen = false;
+          try { seen = sessionStorage.getItem(key) === '1'; } catch (error) { seen = false; }
+          if (!seen) {
+            reloaded = true;
+            try { sessionStorage.setItem(key, '1'); } catch (error) {}
+            setTimeout(function () {
+              if (typeof window.fluxPjaxReload === 'function') window.fluxPjaxReload();
+              else location.reload();
+            }, 900);
+          }
+        }
+      });
+      setTimeout(tick, data.active ? 900 : 4000);
+    } catch (error) {
+      setTimeout(tick, 5000);
+    }
+  }
+  tick();
+})();
+"#;
+
+const STYLE: &str = r##"
+:root {
+  color-scheme: light;
+  --bg:#f1f4ef;
+  --surface:#fbfcfa;
+  --surface-strong:#ffffff;
+  --sidebar:#f7f9f5;
+  --sidebar-soft:#e8eee6;
+  --text:#1f2a23;
+  --muted:#6b7a70;
+  --line:#e0e7de;
+  --line-strong:#d2ddd2;
+  --brand:#416a52;
+  --brand-strong:#32543f;
+  --brand-soft:#e5efe7;
+  --brand-ink:#f8fbf9;
+  --field:#f4f7f2;
+  --row-hover:#f7faf6;
+  --glow:rgba(91,138,102,.16);
+  --shadow:0 18px 50px rgba(35,55,42,.075);
+  --shadow-soft:0 8px 24px rgba(35,55,42,.055);
+  --ok:#2f7a57;
+  --ok-soft:#e4f2e9;
+  --bad:#b04e4a;
+  --bad-soft:#f8e9e7;
+  --warn:#96671f;
+  --warn-soft:#f7eedb;
+  --idle:#eef2ed;
+  --idle-text:#6f7b73;
+  --scrollbar:#c9d4ca;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg:#131915;
+  --surface:#1a221c;
+  --surface-strong:#202a23;
+  --sidebar:#171e19;
+  --sidebar-soft:#263129;
+  --text:#ecf2ec;
+  --muted:#9aa89e;
+  --line:#2d3931;
+  --line-strong:#3a473d;
+  --brand:#9ac8a7;
+  --brand-strong:#b7dcc2;
+  --brand-soft:#26372c;
+  --brand-ink:#162018;
+  --field:#222c25;
+  --row-hover:#222d26;
+  --glow:rgba(92,152,110,.13);
+  --shadow:0 20px 54px rgba(0,0,0,.26);
+  --shadow-soft:0 8px 24px rgba(0,0,0,.18);
+  --ok:#84c7a4;
+  --ok-soft:#22362b;
+  --bad:#e49b98;
+  --bad-soft:#3a2523;
+  --warn:#e0ba79;
+  --warn-soft:#3a3021;
+  --idle:#29332c;
+  --idle-text:#a0ada3;
+  --scrollbar:#445147;
+}
+* { box-sizing:border-box; }
+html { height:100%; }
+body {
+  margin:0;
+  min-height:100%;
+  font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+  background:var(--bg);
+  color:var(--text);
+  font-size:14px;
+  line-height:1.6;
+  -webkit-font-smoothing:antialiased;
+  text-rendering:optimizeLegibility;
+}
+body.nav-open { overflow:hidden; }
+::selection { background:var(--brand-soft); color:var(--brand-strong); }
+::-webkit-scrollbar { width:10px; height:10px; }
+::-webkit-scrollbar-track { background:transparent; }
+::-webkit-scrollbar-thumb { background:var(--scrollbar); border:3px solid transparent; border-radius:99px; background-clip:padding-box; }
+a { color:var(--brand); text-decoration:none; }
+a:hover { color:var(--brand-strong); }
+a:focus-visible, button:focus-visible, .nav-item:focus-visible { outline:2px solid var(--brand); outline-offset:2px; }
+svg { display:block; }
+.app-atmosphere {
+  min-height:100vh;
+  min-height:100dvh;
+  background-color:var(--bg);
+  background-image:
+    radial-gradient(ellipse at 100% 100%, var(--glow), transparent 55%),
+    radial-gradient(ellipse at 0% 0%, color-mix(in oklab, var(--glow) 55%, transparent), transparent 42%);
+}
+.layout { display:flex; gap:14px; height:100vh; height:100dvh; max-width:1720px; margin:0 auto; padding:14px; }
+
+.sidebar {
+  position:sticky;
+  top:14px;
+  display:flex;
+  flex:0 0 224px;
+  flex-direction:column;
+  width:224px;
+  height:calc(100vh - 28px);
+  height:calc(100dvh - 28px);
+  padding:14px 12px 12px;
+  overflow:auto;
+  border:1px solid color-mix(in oklab, var(--line) 72%, transparent);
+  border-radius:22px;
+  background:color-mix(in oklab, var(--sidebar) 93%, transparent);
+  color:var(--text);
+  backdrop-filter:blur(18px) saturate(115%);
+  scrollbar-width:none;
+}
+.sidebar::-webkit-scrollbar { display:none; }
+.logo {
+  display:flex;
+  align-items:center;
+  gap:11px;
+  padding:6px 8px 20px;
+  color:var(--text);
+}
+.logo:hover { color:var(--text); }
+.logo-mark {
+  display:grid;
+  flex:0 0 42px;
+  width:42px;
+  height:42px;
+  place-items:center;
+  border-radius:14px;
+  background:linear-gradient(145deg,#4e7960,#2e4c3a);
+  color:#f6fbf7;
+  box-shadow:0 8px 18px rgba(39,71,51,.22);
+}
+.logo-mark svg { width:21px; height:21px; }
+.logo-copy { min-width:0; }
+.logo strong { display:block; font-size:16px; font-weight:700; line-height:1.2; letter-spacing:-.03em; }
+.logo span { display:block; margin-top:3px; color:var(--muted); font-size:10.5px; letter-spacing:.08em; }
+.nav { display:flex; flex-direction:column; gap:3px; }
+.nav-label {
+  margin:16px 12px 6px;
+  color:var(--muted);
+  font-size:10px;
+  font-weight:650;
+  letter-spacing:.16em;
+  text-transform:uppercase;
+}
+.nav-item {
+  position:relative;
+  display:flex;
+  align-items:center;
+  gap:11px;
+  min-height:44px;
+  padding:10px 12px;
+  border-radius:14px;
+  color:var(--muted);
+  font-size:14px;
+  font-weight:520;
+  transition:background-color 160ms ease, color 160ms ease, transform 160ms ease;
+}
+.nav-item:hover { background:var(--sidebar-soft); color:var(--text); }
+.nav-item.active { background:var(--brand-soft); color:var(--brand-strong); font-weight:650; }
+.nav-item.active::after {
+  content:"";
+  width:6px;
+  height:6px;
+  margin-left:auto;
+  border-radius:50%;
+  background:var(--brand);
+  box-shadow:0 0 0 4px color-mix(in oklab, var(--brand) 14%, transparent);
+}
+.nav-icon { display:grid; width:20px; height:20px; flex:0 0 20px; place-items:center; opacity:.9; }
+.nav-icon svg { width:19px; height:19px; }
+.sidebar-close { display:none; position:absolute; top:14px; right:14px; }
+.sidebar-foot {
+  display:flex;
+  flex-direction:column;
+  gap:7px;
+  margin-top:auto;
+  padding:15px 10px 4px;
+  border-top:1px solid color-mix(in oklab, var(--line) 75%, transparent);
+  color:var(--muted);
+  font-size:11px;
+}
+.sidebar-foot .foot-line { display:flex; align-items:center; gap:7px; }
+.sidebar-foot strong { color:var(--text); font-weight:600; }
+.foot-badge { margin-left:auto; padding:2px 7px; border-radius:999px; background:var(--field); font-size:9.5px; letter-spacing:.08em; }
+
+.main {
+  flex:1;
+  min-width:0;
+  height:calc(100vh - 28px);
+  height:calc(100dvh - 28px);
+  overflow:auto;
+  border:1px solid color-mix(in oklab, var(--line) 70%, transparent);
+  border-radius:22px;
+  background:color-mix(in oklab, var(--surface) 82%, var(--bg));
+  box-shadow:var(--shadow-soft);
+  scrollbar-gutter:stable;
+}
+.topbar {
+  position:sticky;
+  top:0;
+  z-index:20;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:18px;
+  height:68px;
+  padding:0 28px;
+  border-bottom:1px solid color-mix(in oklab, var(--line) 72%, transparent);
+  background:color-mix(in oklab, var(--surface) 82%, transparent);
+  backdrop-filter:blur(18px) saturate(115%);
+}
+.topbar-left { display:flex; min-width:0; align-items:center; gap:10px; }
+.status-pill {
+  display:inline-flex;
+  align-items:center;
+  gap:8px;
+  min-height:36px;
+  padding:7px 13px;
+  border:1px solid color-mix(in oklab, var(--line) 72%, transparent);
+  border-radius:999px;
+  background:var(--field);
+  color:var(--muted);
+  font-size:12.5px;
+  white-space:nowrap;
+}
+.status { display:flex; align-items:center; gap:8px; color:var(--muted); font-size:12.5px; }
+.topbar .right { display:flex; align-items:center; gap:10px; color:var(--muted); font-size:12px; }
+.top-stat {
+  display:inline-flex;
+  align-items:center;
+  gap:5px;
+  padding:5px 9px;
+  border-radius:999px;
+  background:color-mix(in oklab, var(--field) 82%, transparent);
+  white-space:nowrap;
+}
+.top-stat em { color:var(--muted); font-style:normal; }
+.top-stat strong { color:var(--text); font-weight:650; }
+.icon-btn {
+  display:inline-flex;
+  width:40px;
+  height:40px;
+  flex:0 0 40px;
+  align-items:center;
+  justify-content:center;
+  padding:0;
+  border:1px solid color-mix(in oklab, var(--line) 72%, transparent);
+  border-radius:50%;
+  background:var(--surface-strong);
+  color:var(--muted);
+  cursor:pointer;
+  transition:background-color 160ms ease, color 160ms ease, border-color 160ms ease;
+}
+.icon-btn:hover { border-color:color-mix(in oklab, var(--brand) 32%, var(--line)); color:var(--brand); }
+.icon-btn svg { width:18px; height:18px; }
+.mobile-menu { display:none; }
+.sidebar .sidebar-close { display:none; }
+.theme-toggle .moon { display:none; }
+:root[data-theme="dark"] .theme-toggle .sun { display:none; }
+:root[data-theme="dark"] .theme-toggle .moon { display:block; }
+.nav-backdrop {
+  display:none;
+  position:fixed;
+  inset:0;
+  z-index:70;
+  background:rgba(8,15,10,.42);
+  opacity:0;
+  pointer-events:none;
+  backdrop-filter:blur(4px);
+  transition:opacity 220ms ease;
+}
+
+.dot { display:inline-block; width:8px; height:8px; flex:0 0 8px; border-radius:50%; background:var(--idle-text); }
+.dot.ok { background:var(--ok); box-shadow:0 0 0 4px color-mix(in oklab, var(--ok) 13%, transparent); }
+.dot.busy { background:var(--brand); box-shadow:0 0 0 4px color-mix(in oklab, var(--brand) 14%, transparent); animation:pulse 1.4s infinite; }
+.dot.warn { background:var(--warn); box-shadow:0 0 0 4px color-mix(in oklab, var(--warn) 13%, transparent); }
+.dot.bad { background:var(--bad); box-shadow:0 0 0 4px color-mix(in oklab, var(--bad) 13%, transparent); }
+@keyframes pulse { 0%,100% { opacity:1; } 50% { opacity:.4; } }
+
+.content { width:100%; max-width:1500px; margin:0 auto; padding:30px 32px 48px; }
+.page-head { display:flex; align-items:flex-end; justify-content:space-between; gap:20px; margin-bottom:26px; }
+.page-head h1 { margin:0; font-size:32px; font-weight:700; line-height:1.18; letter-spacing:-.045em; }
+.page-head p { max-width:680px; margin:8px 0 0; color:var(--muted); font-size:14px; line-height:1.65; }
+.eyebrow {
+  display:inline-flex;
+  align-items:center;
+  gap:7px;
+  margin-bottom:10px;
+  color:var(--brand);
+  font-size:11px;
+  font-weight:650;
+  letter-spacing:.14em;
+  text-transform:uppercase;
+}
+.eyebrow-dot { width:6px; height:6px; border-radius:50%; background:var(--brand); }
+
+.grid { display:grid; align-items:start; gap:16px; }
+.grid.cols-4 { grid-template-columns:repeat(4,minmax(0,1fr)); }
+.grid.cols-3 { grid-template-columns:repeat(3,minmax(0,1fr)); }
+.grid.cols-2 { grid-template-columns:repeat(2,minmax(0,1fr)); }
+
+.card {
+  padding:22px;
+  border:1px solid color-mix(in oklab, var(--line) 78%, transparent);
+  border-radius:22px;
+  background:var(--surface-strong);
+  box-shadow:var(--shadow-soft);
+}
+.card h2, .card h3 { margin:0 0 5px; color:var(--text); font-size:18px; font-weight:650; line-height:1.35; letter-spacing:-.025em; }
+.card .sub { margin:0 0 18px; color:var(--muted); font-size:13px; }
+.section { margin-top:26px; }
+.section-title { display:flex; align-items:center; justify-content:space-between; gap:12px; margin:0 0 12px; }
+.section-title h2 { margin:0; font-size:19px; font-weight:650; letter-spacing:-.025em; }
+.section-title a { color:var(--muted); font-weight:550; }
+.section-title a:hover { color:var(--brand); }
+
+.stat-card {
+  position:relative;
+  display:flex;
+  flex-direction:column;
+  min-height:158px;
+  overflow:hidden;
+  justify-content:space-between;
+}
+.stat-card > * { position:relative; z-index:1; }
+.stat-card::after {
+  content:"";
+  position:absolute;
+  right:-44px;
+  bottom:-76px;
+  width:178px;
+  height:178px;
+  border-radius:50%;
+  background:color-mix(in oklab, var(--brand-soft) 85%, transparent);
+  pointer-events:none;
+}
+.stat-card:first-child {
+  border-color:transparent;
+  background:linear-gradient(145deg,#3d624b 0%,#567c63 100%);
+  color:#f5faf6;
+  box-shadow:0 18px 38px rgba(45,76,55,.18);
+}
+.stat-card:first-child::after { width:210px; height:210px; right:-70px; bottom:-94px; background:rgba(255,255,255,.10); }
+.stat-card:first-child .stat-label, .stat-card:first-child .stat-foot { color:rgba(245,250,246,.72); }
+.stat-card:first-child .stat-label span:last-child { color:rgba(245,250,246,.9); }
+.stat-card:first-child .stat-value { color:#fff; }
+.stat-label { display:flex; justify-content:space-between; gap:12px; color:var(--muted); font-size:12px; }
+.stat-label span:last-child { font-weight:600; letter-spacing:.04em; }
+.stat-value { margin-top:16px; font-size:36px; font-weight:700; line-height:1.05; letter-spacing:-.06em; }
+.stat-foot { margin-top:10px; color:var(--muted); font-size:11.5px; }
+
+.quick-card {
+  position:relative;
+  overflow:hidden;
+  background:
+    radial-gradient(ellipse at 100% 100%, color-mix(in oklab, var(--brand) 16%, transparent), transparent 50%),
+    linear-gradient(145deg, color-mix(in oklab, var(--brand-soft) 72%, var(--surface-strong)), var(--surface-strong) 58%);
+}
+.quick-card::after {
+  content:"";
+  position:absolute;
+  right:-92px;
+  bottom:-130px;
+  width:330px;
+  height:330px;
+  border-radius:50%;
+  background:repeating-radial-gradient(circle at center, color-mix(in oklab, var(--brand) 20%, transparent) 0 1px, transparent 1px 13px);
+  opacity:.55;
+  pointer-events:none;
+}
+.quick-card > * { position:relative; z-index:1; }
+.quick-card h2 { font-size:24px; letter-spacing:-.035em; }
+.quick-card .sub { max-width:760px; }
+
+label.field { display:block; margin:0 0 7px; color:var(--muted); font-size:12.5px; font-weight:550; }
+input[type=text], input[type=password], input[type=number], input[type=url], textarea, select {
+  width:100%;
+  min-height:44px;
+  padding:10px 13px;
+  border:1px solid color-mix(in oklab, var(--line) 82%, transparent);
+  border-radius:14px;
+  background:var(--field);
+  color:var(--text);
+  font:inherit;
+  outline:none;
+  transition:border-color 160ms ease, box-shadow 160ms ease, background-color 160ms ease;
+}
+input::placeholder, textarea::placeholder { color:color-mix(in oklab, var(--muted) 72%, transparent); }
+input:focus, textarea:focus, select:focus {
+  border-color:color-mix(in oklab, var(--brand) 48%, var(--line));
+  background:var(--surface-strong);
+  box-shadow:0 0 0 4px color-mix(in oklab, var(--brand) 12%, transparent);
+}
+textarea { min-height:120px; resize:vertical; border-radius:16px; }
+.form-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px 18px; }
+.form-grid .full { grid-column:1 / -1; }
+.field-row { margin-bottom:16px; }
+
+.btn {
+  display:inline-flex;
+  min-height:38px;
+  align-items:center;
+  justify-content:center;
+  gap:7px;
+  padding:8px 16px;
+  border:1px solid color-mix(in oklab, var(--line) 88%, transparent);
+  border-radius:999px;
+  background:var(--surface-strong);
+  color:var(--text);
+  font:inherit;
+  font-size:13px;
+  font-weight:600;
+  white-space:nowrap;
+  cursor:pointer;
+  transition:background-color 160ms ease, border-color 160ms ease, color 160ms ease, transform 160ms ease;
+}
+.btn:hover { border-color:color-mix(in oklab, var(--brand) 30%, var(--line)); background:color-mix(in oklab, var(--brand-soft) 42%, var(--surface-strong)); color:var(--brand-strong); }
+.btn.primary { border-color:transparent; background:var(--brand); color:var(--brand-ink); box-shadow:0 8px 18px color-mix(in oklab, var(--brand) 24%, transparent); }
+.btn.primary:hover { background:var(--brand-strong); color:var(--brand-ink); }
+.btn.danger { border-color:color-mix(in oklab, var(--bad) 26%, var(--line)); color:var(--bad); }
+.btn.danger:hover { background:var(--bad-soft); color:var(--bad); }
+.btn.small { min-height:30px; padding:5px 10px; font-size:12px; }
+.btn:disabled { opacity:.5; cursor:not-allowed; transform:none; }
+.actions { display:flex; flex-wrap:wrap; align-items:center; gap:9px; }
+.toolbar { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; margin-bottom:16px; }
+.toolbar form { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+.toolbar select { width:auto; min-width:200px; max-width:100%; }
+.filters { display:flex; flex-wrap:wrap; gap:6px; }
+.chip {
+  padding:6px 12px;
+  border:1px solid color-mix(in oklab, var(--line) 78%, transparent);
+  border-radius:999px;
+  background:var(--surface-strong);
+  color:var(--muted);
+  font-size:12.5px;
+}
+.chip:hover { color:var(--brand); border-color:color-mix(in oklab, var(--brand) 28%, var(--line)); }
+.chip.active { border-color:transparent; background:var(--brand-soft); color:var(--brand-strong); font-weight:650; }
+
+table { width:100%; border-collapse:collapse; }
+.table-scroll { width:100%; overflow-x:auto; -webkit-overflow-scrolling:touch; }
+.table-scroll table { min-width:680px; }
+th {
+  padding:10px 10px;
+  border-bottom:1px solid var(--line);
+  color:var(--muted);
+  font-size:10.5px;
+  font-weight:650;
+  letter-spacing:.1em;
+  text-align:left;
+  text-transform:uppercase;
+  white-space:nowrap;
+}
+td { padding:13px 10px; border-bottom:1px solid color-mix(in oklab, var(--line) 62%, transparent); font-size:13px; vertical-align:middle; }
+tr:last-child td { border-bottom:0; }
+tbody tr { transition:background-color 140ms ease; }
+tbody tr:hover td { background:var(--row-hover); }
+
+.badge {
+  display:inline-flex;
+  align-items:center;
+  padding:4px 9px;
+  border-radius:999px;
+  font-size:11px;
+  font-weight:650;
+  letter-spacing:.01em;
+  white-space:nowrap;
+}
+.badge.ok { background:var(--ok-soft); color:var(--ok); }
+.badge.bad { background:var(--bad-soft); color:var(--bad); }
+.badge.busy { background:var(--brand-soft); color:var(--brand-strong); }
+.badge.warn { background:var(--warn-soft); color:var(--warn); }
+.badge.muted, .badge.idle { background:var(--idle); color:var(--idle-text); }
+.progress { display:flex; min-width:150px; align-items:center; gap:9px; }
+.progress-track { flex:1; min-width:60px; height:6px; overflow:hidden; border-radius:99px; background:var(--idle); }
+.progress-fill { height:100%; border-radius:99px; background:linear-gradient(90deg,#7fa88a,var(--brand)); transition:width .4s ease; }
+.progress-text { color:var(--muted); font-size:11px; white-space:nowrap; }
+
+.muted { color:var(--muted); }
+.small { font-size:12px; }
+.mono { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:12px; }
+.truncate { max-width:320px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.alert { margin-bottom:16px; padding:12px 16px; border:1px solid transparent; border-radius:16px; font-size:13px; }
+.alert.success { border-color:color-mix(in oklab, var(--ok) 18%, transparent); background:var(--ok-soft); color:var(--ok); }
+.alert.error { border-color:color-mix(in oklab, var(--bad) 18%, transparent); background:var(--bad-soft); color:var(--bad); }
+.empty { padding:52px 16px; color:var(--muted); text-align:center; }
+.empty-icon { display:grid; width:64px; height:64px; margin:0 auto 14px; place-items:center; border-radius:50%; background:var(--field); color:var(--brand); font-size:26px; }
+.empty-title { margin:0 0 3px; color:var(--text); font-weight:650; }
+.empty-hint { margin:0; font-size:12.5px; }
+.kv { display:grid; grid-template-columns:132px 1fr; gap:10px 14px; margin:0; font-size:13px; }
+.kv dt { color:var(--muted); }
+.kv dd { margin:0; min-width:0; overflow-wrap:anywhere; }
+.tabs { display:flex; gap:20px; margin-bottom:16px; border-bottom:1px solid var(--line); }
+.tab { padding:9px 2px; border-bottom:2px solid transparent; color:var(--muted); font-size:13px; }
+.tab.active { border-bottom-color:var(--brand); color:var(--brand-strong); font-weight:650; }
+
+details.batch {
+  margin-bottom:10px;
+  overflow:hidden;
+  border:1px solid color-mix(in oklab, var(--line) 78%, transparent);
+  border-radius:18px;
+  background:var(--surface-strong);
+}
+details.batch summary { display:flex; align-items:center; gap:12px; padding:14px 16px; list-style:none; cursor:pointer; }
+details.batch summary::-webkit-details-marker { display:none; }
+details.batch[open] summary { border-bottom:1px solid var(--line); }
+.batch-name { font-weight:650; }
+.pill { padding:3px 8px; border-radius:999px; background:var(--field); color:var(--muted); font-size:11px; }
+
+.source-admin summary { display:flex; align-items:center; gap:10px; list-style:none; cursor:pointer; }
+.source-admin summary::-webkit-details-marker { display:none; }
+.source-preview { margin-top:12px; padding:13px 15px; border:1px solid var(--line); border-radius:14px; background:var(--field); }
+.source-preview-head { display:flex; align-items:center; gap:8px; margin-bottom:10px; }
+.source-preview .kv { grid-template-columns:88px 1fr; gap:7px 12px; }
+.manual-search-form { display:inline-flex; align-items:center; gap:6px; flex-wrap:wrap; }
+.manual-search-form select { width:auto; min-height:32px; padding:5px 26px 5px 10px; border-radius:999px; font-size:11.5px; }
+.manual-search-form input[type="text"] { width:150px; min-height:32px; padding:5px 10px; border-radius:999px; font-size:11.5px; }
+.test-search-results:empty { display:none; }
+.test-search-results { margin-top:12px; }
+.test-search-head { margin-bottom:7px; }
+.test-track-row { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:9px 10px; border:1px solid color-mix(in oklab,var(--line) 75%,transparent); border-radius:12px; background:var(--field); margin-top:7px; }
+.test-track-meta { min-width:0; }
+.test-track-meta strong { display:block; font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.test-track-meta span { display:block; margin-top:2px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.test-track-row .actions { flex:0 0 auto; margin:0; }
+.manual-result:empty { display:none; }
+.manual-result { margin-top:12px; }
+.manual-report { padding:13px; border:1px solid color-mix(in oklab,var(--line) 80%,transparent); border-radius:14px; background:var(--field); }
+.manual-report-head { display:flex; align-items:flex-start; justify-content:space-between; gap:10px; margin-bottom:9px; }
+.manual-report-head strong { display:block; font-size:12.5px; }
+.manual-report-head span { display:block; margin-top:2px; }
+.manual-report table { min-width:0; }
+.manual-report th, .manual-report td { padding:7px 6px; font-size:11px; }
+.manual-report .table-scroll { overflow-x:auto; }
+.qr-box { display:flex; align-items:center; gap:18px; padding:16px; border:1px dashed color-mix(in oklab, var(--line-strong) 88%, transparent); border-radius:18px; background:var(--field); }
+.qr-url { color:var(--muted); font-size:12px; word-break:break-all; }
+.inline-form { display:inline; }
+.nowrap { white-space:nowrap; }
+.hide-sm { display:inline-flex; }
+.htmx-indicator { opacity:0; transition:opacity .2s ease; }
+.htmx-request .htmx-indicator, .htmx-request.htmx-indicator { opacity:1; }
+
+.account-cell { display:flex; align-items:center; gap:12px; min-width:190px; }
+.account-cell strong { display:block; line-height:1.3; }
+.selection-box { padding:16px; border:1px solid color-mix(in oklab,var(--line) 82%,transparent); border-radius:18px; background:var(--field); }
+.selection-title { display:flex; align-items:center; justify-content:space-between; gap:10px; margin-bottom:10px; }
+.selection-form { display:flex; align-items:center; gap:8px; }
+.selection-form select { flex:1; min-width:0; background:var(--surface-strong); }
+.selection-box p { margin:9px 0 0; }
+
+.tab span { display:inline-flex; min-width:20px; height:20px; margin-left:7px; align-items:center; justify-content:center; padding:0 6px; border-radius:999px; background:var(--idle); color:var(--idle-text); font-size:10.5px; font-weight:650; }
+.tab.active span { background:var(--brand-soft); color:var(--brand-strong); }
+.playlist-card-wrap { display:flex; min-width:0; flex-direction:column; }
+.playlist-card-wrap .playlist-card { flex:1; }
+.playlist-card-actions { display:flex; gap:6px; padding:8px 2px 0; flex-wrap:wrap; }
+.playlist-card-actions .inline-form { flex:1; min-width:0; }
+.playlist-card-actions .btn { width:100%; }
+.playlist-section-actions { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+.track-toolbar { display:flex; align-items:center; gap:12px; margin-bottom:12px; flex-wrap:wrap; }
+.track-toolbar .inline-form { display:flex; align-items:center; gap:8px; }
+.table-scroll .check { width:34px; text-align:center; }
+.table-scroll .check input { accent-color:var(--brand); }
+.track-download { color:var(--brand); }
+.matrix-targets { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:10px; }
+.matrix-target-chip { display:inline-flex; align-items:center; gap:7px; padding:7px 11px; border:1px solid var(--line); border-radius:999px; background:var(--field); color:var(--text); font-size:12.5px; cursor:pointer; }
+.matrix-target-chip input { accent-color:var(--brand); }
+.matrix-custom { display:flex; gap:8px; flex-wrap:wrap; }
+.matrix-custom select, .matrix-custom input { max-width:230px; }
+.matrix-summary { margin:14px 0 10px; color:var(--muted); font-size:12px; }
+.matrix-table table { min-width:760px; }
+.matrix-table th, .matrix-table td { text-align:center; vertical-align:middle; }
+.matrix-table th:first-child, .matrix-table td:first-child { text-align:left; }
+.matrix-cell { display:inline-flex; min-width:42px; align-items:center; justify-content:center; padding:3px 7px; border-radius:7px; font-size:11.5px; font-weight:600; }
+.matrix-cell.ok { background:var(--ok-soft); color:var(--ok); }
+.matrix-cell.bad { background:var(--bad-soft); color:var(--bad); }
+.matrix-cell.muted { background:var(--idle); color:var(--idle-text); }
+.playlist-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(178px,1fr)); gap:16px; }
+.playlist-card { display:flex; min-width:0; flex-direction:column; overflow:hidden; border:1px solid color-mix(in oklab,var(--line) 78%,transparent); border-radius:20px; background:var(--surface-strong); box-shadow:0 2px 9px color-mix(in oklab,var(--shadow-soft) 42%,transparent); transition:transform .18s ease, box-shadow .18s ease, border-color .18s ease; }
+.playlist-card:hover { transform:translateY(-2px); border-color:color-mix(in oklab,var(--brand) 26%,var(--line)); box-shadow:0 14px 28px color-mix(in oklab,var(--shadow-soft) 65%,transparent); }
+.playlist-cover-wrap { position:relative; aspect-ratio:1/1; overflow:hidden; background:linear-gradient(145deg,var(--brand-soft),var(--field)); }
+.playlist-cover { width:100%; height:100%; object-fit:cover; display:block; }
+.playlist-cover-fallback { width:100%; height:100%; display:grid; place-items:center; color:var(--brand); background:linear-gradient(145deg,var(--brand-soft),var(--field)); }
+.playlist-cover-fallback svg { width:38%; height:38%; opacity:.72; }
+.playlist-card-body { display:flex; min-width:0; flex-direction:column; gap:7px; padding:13px 14px 14px; }
+.playlist-card-top { display:flex; align-items:center; justify-content:space-between; gap:6px; }
+.playlist-card h3 { margin:0; overflow:hidden; color:var(--text); font-size:14px; font-weight:650; line-height:1.35; text-overflow:ellipsis; white-space:nowrap; }
+.playlist-card p { margin:0; overflow:hidden; color:var(--muted); font-size:12px; text-overflow:ellipsis; white-space:nowrap; }
+.playlist-sync { color:var(--muted); font-size:10.5px; }
+.playlist-section + .playlist-section { margin-top:22px; padding-top:22px; border-top:1px solid var(--line); }
+.playlist-section-title { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+.playlist-section-title h2 { margin:0; }
+.account-chip { display:inline-flex; align-items:center; gap:8px; max-width:100%; padding:5px 10px 5px 6px; border:1px solid var(--line); border-radius:999px; background:var(--surface-strong); color:var(--muted); font-size:12px; }
+.account-chip img, .account-dot { width:24px; height:24px; border-radius:50%; object-fit:cover; background:var(--brand-soft); }
+.account-dot { display:grid; place-items:center; color:var(--brand); font-size:11px; }
+.playlist-empty-inline { padding:26px 16px; border:1px dashed var(--line-strong); border-radius:16px; color:var(--muted); font-size:12.5px; text-align:center; }
+.playlist-hero { display:flex; align-items:flex-start; gap:24px; margin-bottom:22px; padding:22px; border:1px solid color-mix(in oklab,var(--line) 80%,transparent); border-radius:24px; background:linear-gradient(135deg,var(--surface-strong),var(--field)); box-shadow:0 10px 30px color-mix(in oklab,var(--shadow-soft) 45%,transparent); }
+.playlist-hero-cover { width:190px; height:190px; flex:none; border-radius:20px; object-fit:cover; background:var(--brand-soft); box-shadow:0 12px 24px color-mix(in oklab,var(--shadow-soft) 55%,transparent); }
+.playlist-hero-copy { display:flex; min-width:0; flex:1; flex-direction:column; gap:9px; }
+.playlist-hero-copy h2 { margin:0; font-size:clamp(24px,3vw,38px); line-height:1.12; letter-spacing:-.03em; }
+.playlist-hero-meta { margin:0; color:var(--muted); font-size:13px; }
+.playlist-hero-copy .actions { margin-top:5px; }
+.playlist-hero-copy .actions form.inline-form { display:flex; align-items:center; gap:8px; }
+.playlist-hero-copy .actions select { width:auto; min-width:132px; min-height:38px; padding-top:7px; padding-bottom:7px; }
+
+@media (prefers-reduced-motion:no-preference) {
+  body, .sidebar, .main, .card, .nav-item, .btn { transition:background-color 180ms ease, color 180ms ease, border-color 180ms ease; }
+}
+.track-play {
+  display:inline-grid;
+  width:28px;
+  height:28px;
+  margin-right:7px;
+  place-items:center;
+  border:1px solid color-mix(in oklab, var(--line) 82%, transparent);
+  border-radius:50%;
+  background:var(--surface-strong);
+  color:var(--brand-strong);
+  font-size:10px;
+  cursor:pointer;
+  vertical-align:middle;
+}
+.track-play:hover { border-color:var(--brand); background:var(--brand-soft); }
+.track-index { white-space:nowrap; }
+.track-index .mono { color:var(--muted); }
+
+.audio-player {
+  position:fixed;
+  z-index:70;
+  left:calc(50% + 112px);
+  right:auto;
+  bottom:16px;
+  display:grid;
+  grid-template-columns:48px minmax(120px,1.1fr) auto minmax(150px,1.5fr) auto auto;
+  align-items:center;
+  gap:14px;
+  width:min(1020px, calc(100vw - 340px));
+  padding:11px 14px;
+  border:1px solid color-mix(in oklab, var(--line) 72%, transparent);
+  border-radius:18px;
+  background:color-mix(in oklab, var(--surface-strong) 94%, transparent);
+  box-shadow:0 18px 50px rgba(20,35,26,.18);
+  backdrop-filter:blur(18px) saturate(120%);
+  transform:translateX(-50%);
+}
+.audio-player[hidden] { display:none; }
+.audio-player.loading { opacity:.85; }
+body.player-open .content { padding-bottom:132px; }
+.player-cover {
+  display:grid;
+  width:48px;
+  height:48px;
+  place-items:center;
+  overflow:hidden;
+  border-radius:12px;
+  background:var(--brand-soft);
+  background-position:center;
+  background-size:cover;
+  color:var(--brand-strong);
+  font-size:20px;
+}
+.player-cover.has-image { color:transparent; }
+.player-meta { min-width:0; }
+.player-meta strong { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:13px; font-weight:650; }
+.player-meta span { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; margin-top:2px; }
+.player-controls { display:flex; align-items:center; gap:5px; }
+.player-toggle {
+  display:grid;
+  width:38px;
+  height:38px;
+  place-items:center;
+  border:1px solid transparent;
+  border-radius:50%;
+  background:var(--brand);
+  color:var(--brand-ink);
+  font-size:15px;
+  cursor:pointer;
+  box-shadow:0 6px 14px color-mix(in oklab, var(--brand) 20%, transparent);
+}
+.player-toggle:hover { background:var(--brand-strong); }
+.player-controls .icon-btn { width:30px; height:30px; font-size:20px; line-height:1; }
+.player-timeline { display:flex; min-width:0; align-items:center; gap:8px; color:var(--muted); font-size:10.5px; }
+.player-timeline span { flex:0 0 auto; font-variant-numeric:tabular-nums; }
+#player-seek { flex:1; width:100%; accent-color:var(--brand); cursor:pointer; }
+.player-volume { display:flex; align-items:center; gap:7px; color:var(--muted); font-size:10.5px; }
+#player-volume { width:68px; accent-color:var(--brand); cursor:pointer; }
+.player-close { flex:0 0 auto; color:var(--muted); }
+
+.sync-progress {
+  position:fixed;
+  z-index:75;
+  top:84px;
+  right:22px;
+  display:flex;
+  width:min(360px, calc(100vw - 32px));
+  flex-direction:column;
+  gap:8px;
+  pointer-events:none;
+}
+.sync-progress[hidden] { display:none; }
+.sync-job {
+  position:relative;
+  padding:12px 14px;
+  border:1px solid color-mix(in oklab, var(--line) 74%, transparent);
+  border-radius:15px;
+  background:color-mix(in oklab, var(--surface-strong) 95%, transparent);
+  box-shadow:var(--shadow-soft);
+  backdrop-filter:blur(16px);
+  pointer-events:auto;
+}
+.sync-job-head { display:flex; align-items:center; gap:7px; }
+.sync-close {
+  margin-left:2px;
+  width:20px;
+  height:20px;
+  padding:0;
+  border:0;
+  border-radius:999px;
+  background:transparent;
+  color:var(--muted);
+  font-size:14px;
+  line-height:1;
+  cursor:pointer;
+}
+.sync-close:hover { background:var(--field); color:var(--text); }
+.sync-job-head strong { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12px; }
+.sync-percent { margin-left:auto; color:var(--muted); font-size:10.5px; font-variant-numeric:tabular-nums; }
+.sync-track { height:4px; margin:9px 0 7px; overflow:hidden; border-radius:99px; background:var(--field); }
+.sync-fill { height:100%; border-radius:inherit; background:var(--brand); transition:width 300ms ease; }
+.sync-job.failed .sync-fill { background:var(--bad); }
+.sync-detail { overflow:hidden; color:var(--muted); font-size:10.5px; text-overflow:ellipsis; white-space:nowrap; }
+
+@media (max-width:1280px) {
+  .grid.cols-4 { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .grid.cols-3 { grid-template-columns:repeat(2,minmax(0,1fr)); }
+}
+@media (max-width:980px) {
+  .layout { gap:0; padding:0; }
+  .sidebar {
+    position:fixed;
+    top:0;
+    left:0;
+    z-index:80;
+    width:min(280px,84vw);
+    height:100vh;
+    height:100dvh;
+    border-radius:0 24px 24px 0;
+    transform:translateX(-105%);
+    transition:transform 240ms cubic-bezier(.2,.8,.2,1);
+    box-shadow:0 24px 80px rgba(0,0,0,.26);
+  }
+  body.nav-open .sidebar { transform:translateX(0); }
+  .nav-backdrop { display:block; }
+  body.nav-open .nav-backdrop { opacity:1; pointer-events:auto; }
+  .sidebar .sidebar-close { display:flex; }
+  .main { width:100%; height:100vh; height:100dvh; border:0; border-radius:0; }
+  .topbar { height:64px; padding:0 16px; }
+  .mobile-menu { display:flex; }
+  .top-stat.hide-sm { display:none; }
+  .content { padding:22px 16px 40px; }
+  .page-head { align-items:flex-start; flex-direction:column; gap:14px; margin-bottom:22px; }
+  .page-head h1 { font-size:28px; }
+  .page-head p { font-size:13px; }
+  .section-title { align-items:flex-start; flex-direction:column; gap:4px; }
+  .grid.cols-4, .grid.cols-3, .grid.cols-2 { grid-template-columns:1fr; }
+  .form-grid { grid-template-columns:1fr; }
+  .playlist-grid { grid-template-columns:repeat(auto-fill,minmax(150px,1fr)); gap:12px; }
+  .playlist-hero { flex-direction:column; padding:18px; }
+  .playlist-hero-cover { width:min(70vw,220px); height:min(70vw,220px); }
+  .stat-card { min-height:138px; }
+  .stat-value { font-size:32px; }
+  .card { padding:18px; border-radius:18px; }
+  .quick-card h2 { font-size:21px; }
+  .topbar .right { gap:8px; }
+  .audio-player {
+    left:12px;
+    right:12px;
+    bottom:12px;
+    width:auto;
+    grid-template-columns:42px minmax(0,1fr) auto 30px;
+    grid-template-areas:"cover meta controls close" "timeline timeline timeline timeline";
+    gap:10px;
+    padding:10px 12px;
+    transform:none;
+  }
+  .audio-player .player-cover { grid-area:cover; }
+  .audio-player .player-meta { grid-area:meta; }
+  .audio-player .player-controls { grid-area:controls; }
+  .audio-player .player-timeline { grid-area:timeline; }
+  .audio-player .player-close { grid-area:close; width:30px; height:30px; }
+  .audio-player .player-volume { display:none; }
+  .player-cover { width:42px; height:42px; }
+  .sync-progress { top:74px; right:12px; }
+  body.player-open .content { padding-bottom:174px; }
+}
+@media (max-width:640px) {
+  .grid.cols-4, .grid.cols-3 { grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
+  .stat-card { min-height:132px; padding:17px; }
+  .stat-value { font-size:30px; }
+  .top-stat:not(.hide-sm) { display:none; }
+  .status-pill { max-width:calc(100vw - 150px); overflow:hidden; text-overflow:ellipsis; }
+  .status { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  details.batch summary { flex-wrap:wrap; gap:8px; }
+  .kv { grid-template-columns:1fr; gap:3px; }
+  .kv dd { margin-bottom:8px; }
+  .qr-box { flex-direction:column; align-items:flex-start; }
+  table { min-width:560px; }
+  .card:has(table) { overflow-x:auto; }
+}
+@media (prefers-reduced-motion:reduce) {
+  *, *::before, *::after { scroll-behavior:auto !important; animation-duration:.01ms !important; transition-duration:.01ms !important; }
+}
+"##;
+
+pub fn shell(
+    state: &AppState,
+    stats: &TaskStats,
+    today_completed: u64,
+    title: &str,
+    active: &str,
+    body: &str,
+) -> String {
+    let nav = [
+        ("/", "首页", "home", "媒体库"),
+        ("/tasks", "下载任务", "download", ""),
+        ("/playlists", "歌单管理", "playlist", "管理"),
+        ("/schedule", "定时任务", "calendar", ""),
+        ("/sources", "音源管理", "music", ""),
+        ("/accounts", "账号管理", "user", ""),
+        ("/settings", "系统设置", "settings", ""),
+    ];
+    let mut nav_html = String::new();
+    for (href, label, icon, group) in nav {
+        if !group.is_empty() {
+            nav_html.push_str(&format!(r#"<p class="nav-label">{group}</p>"#));
+        }
+        nav_html.push_str(&format!(
+            r#"<a class="nav-item{}" href="{}"><span class="nav-icon">{}</span><span>{}</span></a>"#,
+            if href == active { " active" } else { "" },
+            href,
+            nav_icon(icon),
+            label
+        ));
+    }
+
+    let running = stats.downloading + stats.pending;
+    let status = if running > 0 {
+        format!(r#"<span class="dot busy"></span>运行中 · {running} 个任务"#)
+    } else if stats.paused > 0 {
+        format!(
+            r#"<span class="dot warn"></span>已暂停 · {} 个任务"#,
+            stats.paused
+        )
+    } else {
+        r#"<span class="dot ok"></span>空闲"#.to_string()
+    };
+
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title} · Flux Music</title>
+<script>{THEME_INIT}</script>
+<script src="https://unpkg.com/htmx.org@2.0.4" defer></script>
+<style>{STYLE}</style>
+</head>
+<body>
+<div class="app-atmosphere">
+<div class="layout">
+  <aside class="sidebar" id="sidebar" aria-label="主导航">
+    <button class="icon-btn sidebar-close" type="button" onclick="toggleNav(false)" aria-label="关闭菜单">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+    </button>
+    <a class="logo" href="/">
+      <span class="logo-mark">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+      </span>
+      <span class="logo-copy"><strong>Flux Music</strong><span>本地音乐工作台</span></span>
+    </a>
+    <nav class="nav">{nav_html}</nav>
+    <div class="sidebar-foot">
+      <div class="foot-line"><strong>Flux Music</strong><span class="foot-badge">v{version}</span></div>
+      <div class="foot-line"><span class="dot ok"></span><span>本地音乐库在线</span></div>
+    </div>
+  </aside>
+  <div class="nav-backdrop" onclick="toggleNav(false)"></div>
+  <div class="main">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button class="icon-btn mobile-menu" type="button" onclick="toggleNav(true)" aria-label="打开菜单">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h16"/></svg>
+        </button>
+        <div class="status-pill"><span class="status">{status}</span></div>
+      </div>
+      <div class="right">
+        <span class="top-stat hide-sm"><em>今日完成</em><strong>{today_completed}</strong></span>
+        <span class="top-stat hide-sm"><em>累计</em><strong>{completed}</strong></span>
+        <span class="top-stat hide-sm"><em>运行</em><strong>{uptime}</strong></span>
+        <button class="icon-btn theme-toggle" id="theme-toggle" type="button" onclick="toggleTheme()" aria-label="切换明暗主题">
+          <svg class="sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+          <svg class="moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+        </button>
+      </div>
+    </header>
+    <main class="content">
+      {body}
+    </main>
+  </div>
+</div>
+</div>
+<div id="sync-progress" class="sync-progress" hidden aria-live="polite"></div>
+<div id="audio-player" class="audio-player" hidden aria-label="音乐播放器">
+  <audio id="audio-player-audio" preload="metadata"></audio>
+  <div id="player-cover" class="player-cover">♪</div>
+  <div class="player-meta"><strong id="player-title">未播放</strong><span id="player-artist" class="muted small">选择歌曲开始播放</span></div>
+  <div class="player-controls">
+    <button class="icon-btn" id="player-prev" type="button" aria-label="上一首">‹</button>
+    <button class="player-toggle" id="player-toggle" type="button" aria-label="播放">▶</button>
+    <button class="icon-btn" id="player-next" type="button" aria-label="下一首">›</button>
+  </div>
+  <div class="player-timeline">
+    <span id="player-current">0:00</span>
+    <input id="player-seek" type="range" min="0" max="1000" value="0" step="1" aria-label="播放进度">
+    <span id="player-duration">0:00</span>
+  </div>
+  <div class="player-volume">
+    <span aria-hidden="true">音量</span>
+    <input id="player-volume" type="range" min="0" max="100" value="80" aria-label="音量">
+  </div>
+  <button class="icon-btn player-close" id="player-close" type="button" aria-label="关闭播放器">×</button>
+</div>
+<script>{APP_SCRIPT}</script>
+<script>{PLAYER_SCRIPT}</script>
+<script>{PJAX_SCRIPT}</script>
+<script>{PROGRESS_SCRIPT}</script>
+</body>
+</html>"#,
+        title = esc(title),
+        version = crate::app::APP_VERSION,
+        completed = stats.completed,
+        uptime = esc(&state.uptime_display()),
+    )
+}

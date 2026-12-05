@@ -1,0 +1,8 @@
+name: music-downloader
+version: 1.0.0
+title: 歌单批量下载器
+author: Flux Music
+description: 多平台歌单批量下载，支持 VIP 音质、定时更新与 LX 音源回滚
+category: media
+port: 3080
+entry: /

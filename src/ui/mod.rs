@@ -1,0 +1,86 @@
+//! Topcoat SSR web UI: six pages, HTMX fragments and JSON endpoints.
+
+pub mod accounts;
+pub mod api;
+pub mod home;
+pub mod player;
+pub mod playlists;
+pub mod render;
+pub mod schedule;
+pub mod settings;
+pub mod sources;
+pub mod tasks;
+
+use topcoat::router::Router;
+
+use crate::app::AppState;
+
+pub fn router(state: AppState) -> Router {
+    Router::builder()
+        .with(state)
+        .route(home::dashboard)
+        .route(home::preview)
+        .route(home::download)
+        .route(tasks::page)
+        .route(tasks::fragment)
+        .route(tasks::cancel)
+        .route(tasks::pause)
+        .route(tasks::resume_task)
+        .route(tasks::retry)
+        .route(tasks::cancel_batch)
+        .route(tasks::pause_batch)
+        .route(tasks::resume_batch)
+        .route(tasks::resume)
+        .route(tasks::clear)
+        .route(playlists::page)
+        .route(playlists::refresh)
+        .route(playlists::import)
+        .route(playlists::import_csv)
+        .route(playlists::detail)
+        .route(playlists::export_m3u8)
+        .route(playlists::download)
+        .route(playlists::download_selected)
+        .route(playlists::cache)
+        .route(playlists::import_local)
+        .route(playlists::import_local_all)
+        .route(playlists::cache_all)
+        .route(playlists::delete)
+        .route(player::resolve)
+        .route(player::stream)
+        .route(player::cached_stream)
+        .route(schedule::page)
+        .route(schedule::create)
+        .route(schedule::toggle)
+        .route(schedule::delete)
+        .route(schedule::run_now)
+        .route(sources::page)
+        .route(sources::sync)
+        .route(sources::test)
+        .route(sources::test_all)
+        .route(sources::test_search)
+        .route(sources::manual_test)
+        .route(sources::toggle)
+        .route(sources::rollback)
+        .route(sources::preview)
+        .route(sources::import)
+        .route(accounts::page)
+        .route(accounts::add)
+        .route(accounts::set_active)
+        .route(accounts::select)
+        .route(accounts::delete)
+        .route(accounts::qr_create)
+        .route(accounts::qr_poll)
+        .route(accounts::official_start)
+        .route(accounts::official_poll)
+        .route(settings::page)
+        .route(settings::save)
+        .route(settings::reset_paths)
+        .route(api::health_api)
+        .route(api::progress_api)
+        .route(api::stats_api)
+        .route(api::tasks_api)
+        .route(api::cron_preview)
+        .route(api::search_api)
+        .route(api::providers_api)
+        .build()
+}

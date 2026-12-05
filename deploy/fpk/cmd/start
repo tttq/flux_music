@@ -1,0 +1,32 @@
+#!/bin/sh
+# Start the Docker-based fnOS package.
+set -eu
+
+SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+IMAGE="${MUSIC_DL_IMAGE:-flux-music:1.0.0}"
+DATA_DIR="${APP_DATA_DIR:-/data}"
+MUSIC_DIR="${MUSIC_LIBRARY_DIR:-/music}"
+PORT="${APP_PORT:-3080}"
+
+if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+  if [ -f "$SELF_DIR/../image.tar" ]; then
+    docker load -i "$SELF_DIR/../image.tar"
+  else
+    echo "image $IMAGE not found and image.tar is missing" >&2
+    exit 1
+  fi
+fi
+
+docker rm -f flux-music >/dev/null 2>&1 || true
+docker run -d \
+  --name flux-music \
+  --restart unless-stopped \
+  -p "${PORT}:3080" \
+  -e MUSIC_DL_DATA_DIR=/data \
+  -e MUSIC_DL_DOWNLOAD_ROOT=/music \
+  -e TZ=Asia/Shanghai \
+  -v "${DATA_DIR}:/data" \
+  -v "${MUSIC_DIR}:/music" \
+  "$IMAGE"
+
+echo "music-downloader started on port $PORT"

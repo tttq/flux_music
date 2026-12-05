@@ -1,0 +1,455 @@
+//! Download task list, batch actions and HTMX auto refresh.
+
+use std::collections::BTreeSet;
+
+use topcoat::{
+    context::{context, Cx},
+    router::{
+        content::Html,
+        error::{see_other, SeeOther},
+        path_param, query_params, route,
+    },
+    Result,
+};
+
+use crate::{
+    app::AppState,
+    core::{DownloadStatus, DownloadTask},
+    storage::task_repo::TaskQuery,
+    ui::{home::today_completed, render},
+};
+
+path_param!(task_id);
+path_param!(batch_id);
+
+fn app(cx: &Cx) -> AppState {
+    context::<AppState>(cx).clone()
+}
+
+#[query_params(error = bad_request)]
+#[derive(Debug, Default)]
+pub struct TasksQuery {
+    pub status: Option<String>,
+    pub batch: Option<String>,
+    pub msg: Option<String>,
+    pub err: Option<String>,
+}
+
+fn normalized_status(value: Option<&str>) -> String {
+    match value.unwrap_or("all") {
+        "active" | "completed" | "failed" | "skipped" | "cancelled" | "pending" | "downloading" => {
+            value.unwrap_or("all").to_string()
+        }
+        _ => "all".to_string(),
+    }
+}
+
+#[route(GET "/tasks")]
+pub async fn page(cx: &Cx) -> Result<Html<String>> {
+    let state = app(cx);
+    let query = query_params::<TasksQuery>(cx)?;
+    let status = normalized_status(query.status.as_deref());
+    let batch = query.batch.clone().unwrap_or_default();
+    let msg = query.msg.clone();
+    let err = query.err.clone();
+
+    let stats = state.engine.stats().await.unwrap_or_default();
+    let today = today_completed(&state).await;
+    let table = render_table(&state, &status, &batch).await;
+    let batches = state.tasks.batches(50).await.unwrap_or_default();
+    let batch_options = batches
+        .iter()
+        .map(|item| {
+            format!(
+                r#"<option value="{}"{}>{}（{}）</option>"#,
+                render::attr(&item.batch_id),
+                if item.batch_id == batch {
+                    " selected"
+                } else {
+                    ""
+                },
+                render::esc(&item.playlist_name),
+                item.batch_id
+            )
+        })
+        .collect::<String>();
+    let chips = [
+        ("all", "全部", stats.total),
+        ("active", "进行中", stats.downloading + stats.pending),
+        ("completed", "已完成", stats.completed),
+        ("failed", "失败", stats.failed),
+        ("skipped", "已跳过", stats.skipped),
+        ("cancelled", "已取消", stats.cancelled),
+    ]
+    .into_iter()
+    .map(|(key, label, count)| {
+        format!(
+            r#"<a class="chip{}" href="/tasks?status={}#task-table">{} <span class="muted">{}</span></a>"#,
+            if status == key { " active" } else { "" },
+            key,
+            label,
+            count
+        )
+    })
+    .collect::<String>();
+
+    let body = format!(
+        r#"<div class="page-head">
+  <div><span class="eyebrow"><span class="eyebrow-dot"></span>下载队列</span><h1>下载任务</h1><p>按歌单分组查看进度，支持取消、重试与继续。列表每 4 秒自动刷新。</p></div>
+  <div class="actions">
+    <form method="post" action="/tasks/resume" class="inline-form"><button class="btn">继续未完成任务</button></form>
+    <form method="post" action="/tasks/clear-finished" class="inline-form" onsubmit="return confirm('确定清除所有已完成/失败/跳过/取消的任务记录？文件不会被删除。')"><button class="btn danger">清除已结束记录</button></form>
+  </div>
+</div>
+{flash}
+<div class="grid cols-4">
+  <div class="card stat-card"><div class="stat-label">全部任务</div><div class="stat-value">{total}</div></div>
+  <div class="card stat-card"><div class="stat-label">进行中</div><div class="stat-value">{active}</div></div>
+  <div class="card stat-card"><div class="stat-label">已完成</div><div class="stat-value">{completed}</div></div>
+  <div class="card stat-card"><div class="stat-label">失败</div><div class="stat-value">{failed}</div></div>
+</div>
+<div class="card section">
+  <div class="toolbar">
+    <div class="filters">{chips}</div>
+    <form method="get" action="/tasks" class="actions">
+      <input type="hidden" name="status" value="{status}">
+      <select name="batch" style="min-width:260px"><option value="">全部歌单批次</option>{batch_options}</select>
+      <button class="btn small">筛选</button>
+    </form>
+  </div>
+  {table}
+</div>"#,
+        flash = render::flash(msg.as_deref(), err.as_deref()),
+        total = stats.total,
+        active = stats.downloading + stats.pending,
+        completed = stats.completed,
+        failed = stats.failed,
+        status = render::attr(&status),
+        batch_options = batch_options,
+        chips = chips,
+        table = table,
+    );
+
+    Ok(Html(render::shell(
+        &state,
+        &stats,
+        today,
+        "下载任务",
+        "/tasks",
+        &body,
+    )))
+}
+
+#[route(GET "/tasks/rows")]
+pub async fn fragment(cx: &Cx) -> Result<Html<String>> {
+    let state = app(cx);
+    let query = query_params::<TasksQuery>(cx)?;
+    let status = normalized_status(query.status.as_deref());
+    let batch = query.batch.clone().unwrap_or_default();
+    Ok(Html(render_table(&state, &status, &batch).await))
+}
+
+async fn render_table(state: &AppState, status: &str, batch: &str) -> String {
+    let tasks = state
+        .tasks
+        .list(&TaskQuery {
+            status: Some(status.to_string()),
+            batch_id: if batch.is_empty() {
+                None
+            } else {
+                Some(batch.to_string())
+            },
+            limit: 600,
+            offset: 0,
+        })
+        .await
+        .unwrap_or_default();
+
+    let refresh = format!(
+        r#"hx-get="/tasks/rows?status={}&batch={}" hx-trigger="every 4s" hx-swap="outerHTML""#,
+        render::attr(status),
+        render::attr(batch)
+    );
+
+    if tasks.is_empty() {
+        return format!(
+            r#"<div id="task-table" {}>{}</div>"#,
+            refresh,
+            render::empty_state(
+                "没有符合条件的任务",
+                "调整筛选条件，或在首页粘贴歌单链接开始下载。"
+            )
+        );
+    }
+
+    let mut order: Vec<String> = Vec::new();
+    let mut groups: std::collections::HashMap<String, Vec<&DownloadTask>> =
+        std::collections::HashMap::new();
+    for task in &tasks {
+        if !groups.contains_key(&task.batch_id) {
+            order.push(task.batch_id.clone());
+        }
+        groups.entry(task.batch_id.clone()).or_default().push(task);
+    }
+
+    let mut html = format!(
+        r#"<div id="task-table" {refresh}><div class="muted small" style="margin-bottom:10px">共 {count} 个任务</div>"#,
+        count = tasks.len()
+    );
+    for batch_id in order {
+        let group = &groups[&batch_id];
+        let playlist_name = group
+            .first()
+            .map(|task| task.playlist_name.clone())
+            .unwrap_or_default();
+        let completed = group
+            .iter()
+            .filter(|task| matches!(task.status, DownloadStatus::Completed { .. }))
+            .count();
+        let failed = group
+            .iter()
+            .filter(|task| matches!(task.status, DownloadStatus::Failed { .. }))
+            .count();
+        let active = group
+            .iter()
+            .filter(|task| !task.status.is_terminal())
+            .count();
+        let paused = group
+            .iter()
+            .filter(|task| matches!(task.status, DownloadStatus::Paused))
+            .count();
+        let rows = group.iter().map(|task| task_row(task)).collect::<String>();
+        html.push_str(&format!(
+            r#"<details class="batch" open>
+  <summary>
+    <span class="batch-name">{name}</span>
+    <span class="pill mono">{batch_id}</span>
+    <span class="muted small">{total} 首</span>
+    <span class="muted small">{completed} 完成</span>
+    {active_pill}{paused_pill}{failed_pill}
+    <span style="flex:1"></span>
+    <form method="post" action="/tasks/batch/{batch_id}/pause" class="inline-form"><button class="btn small">暂停批次</button></form>
+    <form method="post" action="/tasks/batch/{batch_id}/resume" class="inline-form"><button class="btn small">继续批次</button></form>
+    <form method="post" action="/tasks/batch/{batch_id}/cancel" class="inline-form" onsubmit="return confirm('取消该批次所有未完成任务？')"><button class="btn small danger">取消未完成</button></form>
+  </summary>
+  <div class="table-scroll"><table><thead><tr><th>歌曲</th><th>音源 / 音质</th><th style="width:210px">进度</th><th>状态</th><th>保存路径</th><th class="nowrap">操作</th></tr></thead><tbody>{rows}</tbody></table></div>
+</details>"#,
+            name = render::esc(&playlist_name),
+            batch_id = render::attr(&batch_id),
+            total = group.len(),
+            active_pill = if active > 0 {
+                format!(r#"<span class="badge busy">{active} 进行中</span>"#)
+            } else {
+                String::new()
+            },
+            failed_pill = if failed > 0 {
+                format!(r#"<span class="badge bad">{failed} 失败</span>"#)
+            } else {
+                String::new()
+            },
+            paused_pill = if paused > 0 {
+                format!(r#"<span class="badge">{paused} 暂停</span>"#)
+            } else {
+                String::new()
+            },
+            completed = completed,
+        ));
+    }
+    html.push_str("</div>");
+    html
+}
+
+fn task_row(task: &DownloadTask) -> String {
+    let source = task
+        .source_used
+        .as_deref()
+        .unwrap_or_else(|| task.track.platform.label());
+    let path = task
+        .target_path
+        .as_deref()
+        .map(|path| {
+            format!(
+                r#"<span class="mono truncate" title="{}">{}</span>"#,
+                render::attr(path),
+                render::esc(path)
+            )
+        })
+        .unwrap_or_else(|| r#"<span class="muted">待解析</span>"#.to_string());
+    let actions = if matches!(task.status, DownloadStatus::Paused) {
+        format!(
+            r#"<form method="post" action="/tasks/{id}/resume" class="inline-form"><button class="btn small">继续</button></form><form method="post" action="/tasks/{id}/cancel" class="inline-form"><button class="btn small danger">取消</button></form>"#,
+            id = task.id
+        )
+    } else if matches!(
+        task.status,
+        DownloadStatus::Failed { .. } | DownloadStatus::Cancelled
+    ) {
+        format!(
+            r#"<form method="post" action="/tasks/{id}/retry" class="inline-form"><button class="btn small">重试</button></form>"#,
+            id = task.id
+        )
+    } else if task.status.is_terminal() {
+        r#"<span class="muted small">—</span>"#.to_string()
+    } else {
+        format!(
+            r#"<form method="post" action="/tasks/{id}/pause" class="inline-form"><button class="btn small">暂停</button></form><form method="post" action="/tasks/{id}/cancel" class="inline-form"><button class="btn small danger">取消</button></form>"#,
+            id = task.id
+        )
+    };
+    let error = task
+        .error
+        .as_deref()
+        .map(|error| {
+            format!(
+                r#"<div class="small" style="color:#b33;max-width:280px" title="{}">{}</div>"#,
+                render::attr(error),
+                render::esc(&error.chars().take(70).collect::<String>())
+            )
+        })
+        .unwrap_or_default();
+    format!(
+        r#"<tr>
+<td><strong>{title}</strong>{error}<div class="muted small">{artist} · {album}</div></td>
+<td><span class="small">{source}</span><div class="muted small">{quality} · {platform}</div></td>
+<td>{progress}</td>
+<td>{status}</td>
+<td>{path}</td>
+<td>{actions}</td>
+</tr>"#,
+        title = render::esc(&task.track.title),
+        artist = render::esc(&task.track.artist),
+        album = render::esc(&task.track.album),
+        source = render::esc(source),
+        quality = task.quality.short_label(),
+        platform = task.track.platform.label(),
+        progress = render::progress_bar(&task.status),
+        status = render::status_badge(&task.status),
+        path = path,
+        actions = actions,
+    )
+}
+
+#[route(POST "/tasks/{task_id}/cancel")]
+pub async fn cancel(cx: &Cx) -> Result<SeeOther> {
+    let state = app(cx);
+    let id = task_id(cx).to_string();
+    match state.engine.cancel(&id).await {
+        Ok(true) => Ok(see_other("/tasks?msg=任务已取消")),
+        Ok(false) => Ok(see_other("/tasks?err=任务不存在或已结束")),
+        Err(error) => Ok(see_other(format!(
+            "/tasks?err={}",
+            crate::providers::encode_query(&error.user_message())
+        ))),
+    }
+}
+
+#[route(POST "/tasks/{task_id}/retry")]
+pub async fn retry(cx: &Cx) -> Result<SeeOther> {
+    let state = app(cx);
+    let id = task_id(cx).to_string();
+    match state.engine.retry(&id).await {
+        Ok(true) => Ok(see_other("/tasks?msg=已重新加入队列")),
+        Ok(false) => Ok(see_other("/tasks?err=只有失败或取消的任务可以重试")),
+        Err(error) => Ok(see_other(format!(
+            "/tasks?err={}",
+            crate::providers::encode_query(&error.user_message())
+        ))),
+    }
+}
+
+#[route(POST "/tasks/{task_id}/pause")]
+pub async fn pause(cx: &Cx) -> Result<SeeOther> {
+    let state = app(cx);
+    let id = task_id(cx).to_string();
+    match state.engine.pause(&id).await {
+        Ok(true) => Ok(see_other("/tasks?msg=任务已暂停")),
+        Ok(false) => Ok(see_other("/tasks?err=任务不存在或已结束")),
+        Err(error) => Ok(see_other(format!(
+            "/tasks?err={}",
+            crate::providers::encode_query(&error.user_message())
+        ))),
+    }
+}
+
+#[route(POST "/tasks/{task_id}/resume")]
+pub async fn resume_task(cx: &Cx) -> Result<SeeOther> {
+    let state = app(cx);
+    let id = task_id(cx).to_string();
+    match state.engine.resume(&id).await {
+        Ok(true) => Ok(see_other("/tasks?msg=任务已继续")),
+        Ok(false) => Ok(see_other("/tasks?err=只有暂停的任务可以继续")),
+        Err(error) => Ok(see_other(format!(
+            "/tasks?err={}",
+            crate::providers::encode_query(&error.user_message())
+        ))),
+    }
+}
+
+#[route(POST "/tasks/batch/{batch_id}/pause")]
+pub async fn pause_batch(cx: &Cx) -> Result<SeeOther> {
+    let state = app(cx);
+    let id = batch_id(cx).to_string();
+    match state.engine.pause_batch(&id).await {
+        Ok(count) => Ok(see_other(format!("/tasks?msg=已暂停 {count} 个任务"))),
+        Err(error) => Ok(see_other(format!(
+            "/tasks?err={}",
+            crate::providers::encode_query(&error.user_message())
+        ))),
+    }
+}
+
+#[route(POST "/tasks/batch/{batch_id}/resume")]
+pub async fn resume_batch(cx: &Cx) -> Result<SeeOther> {
+    let state = app(cx);
+    let id = batch_id(cx).to_string();
+    match state.engine.resume_batch(&id).await {
+        Ok(count) => Ok(see_other(format!("/tasks?msg=已继续 {count} 个任务"))),
+        Err(error) => Ok(see_other(format!(
+            "/tasks?err={}",
+            crate::providers::encode_query(&error.user_message())
+        ))),
+    }
+}
+
+#[route(POST "/tasks/batch/{batch_id}/cancel")]
+pub async fn cancel_batch(cx: &Cx) -> Result<SeeOther> {
+    let state = app(cx);
+    let id = batch_id(cx).to_string();
+    match state.engine.cancel_batch(&id).await {
+        Ok(count) => Ok(see_other(format!("/tasks?msg=已取消 {count} 个任务"))),
+        Err(error) => Ok(see_other(format!(
+            "/tasks?err={}",
+            crate::providers::encode_query(&error.user_message())
+        ))),
+    }
+}
+
+#[route(POST "/tasks/resume")]
+pub async fn resume(cx: &Cx) -> Result<SeeOther> {
+    let state = app(cx);
+    match state.engine.resume_pending().await {
+        Ok(count) => Ok(see_other(format!("/tasks?msg=已恢复 {count} 个任务"))),
+        Err(error) => Ok(see_other(format!(
+            "/tasks?err={}",
+            crate::providers::encode_query(&error.user_message())
+        ))),
+    }
+}
+
+#[route(POST "/tasks/clear-finished")]
+pub async fn clear(cx: &Cx) -> Result<SeeOther> {
+    let state = app(cx);
+    match state.engine.clear_finished().await {
+        Ok(count) => Ok(see_other(format!("/tasks?msg=已清除 {count} 条任务记录"))),
+        Err(error) => Ok(see_other(format!(
+            "/tasks?err={}",
+            crate::providers::encode_query(&error.user_message())
+        ))),
+    }
+}
+
+pub fn status_keys() -> Vec<&'static str> {
+    BTreeSet::from(["all", "active", "completed", "failed"])
+        .into_iter()
+        .collect()
+}

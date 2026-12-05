@@ -1,0 +1,6 @@
+#!/bin/sh
+# Stop the container without touching user data.
+set -eu
+docker stop flux-music >/dev/null 2>&1 || true
+docker rm flux-music >/dev/null 2>&1 || true
+echo "music-downloader stopped"

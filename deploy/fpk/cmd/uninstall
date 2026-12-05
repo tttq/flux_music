@@ -1,0 +1,6 @@
+#!/bin/sh
+# Uninstall keeps /data by design; remove it manually if a full wipe is wanted.
+set -eu
+SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+"$SELF_DIR/stop" || true
+echo "music-downloader uninstalled; user data in /data was preserved"

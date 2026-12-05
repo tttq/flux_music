@@ -1,0 +1,15 @@
+/target
+/dist
+/.smoke
+/.probe
+/.example
+/config.toml
+/data
+/deploy/docker/data
+/deploy/docker/music
+*.log
+.DS_Store
+Thumbs.db
+.repro
+target
+docs

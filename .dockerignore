@@ -1,0 +1,11 @@
+target
+dist
+.git
+.gitignore
+.smoke
+.probe
+.example
+docs
+Readme.md
+deploy/docker/data
+deploy/docker/music

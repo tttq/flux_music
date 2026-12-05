@@ -1,0 +1,28 @@
+//! Core domain models.
+
+pub mod account;
+pub mod download_task;
+pub mod platform;
+pub mod playlist;
+pub mod playlist_import;
+pub mod quality;
+pub mod schedule;
+pub mod source;
+pub mod track;
+
+pub use account::{AccountProfile, MusicAccount, QrLoginSession, QrLoginState, VipLevel};
+pub use download_task::{DownloadStatus, DownloadTask, TaskStats};
+pub use platform::MusicPlatform;
+pub use playlist::{
+    parse_playlist_ref, parse_playlist_refs, qq_chart_order, Playlist, PlaylistOrigin, PlaylistRef,
+    PlaylistSummary, SavedPlaylist, QQ_DEFAULT_CHARTS,
+};
+pub use playlist_import::{parse_netease_csv, CsvTrack};
+pub use quality::Quality;
+pub use schedule::{ScheduleRun, ScheduleTask, TaskKind};
+pub use source::{
+    HealthDimension, HealthReport, LxSource, LxSourceVersion, ManualTestReport, SourceKind,
+    SourceMatrixCell, SourceMatrixRow, SourceStatus, SourceSyncReport, SourceTestMatrix,
+    SourceTestTarget,
+};
+pub use track::{LyricInfo, SearchResult, StreamInfo, Track};

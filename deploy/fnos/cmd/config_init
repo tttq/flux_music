@@ -1,0 +1,92 @@
+#!/bin/bash
+# Validate the paths entered on fnOS's "应用设置" page.
+#
+# This script runs before the page is submitted. It deliberately does not
+# persist anything: config_callback is the single place that writes state, so
+# a failed save cannot leave the app half-configured.
+set -u
+umask 077
+
+APP_ROOT="$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)"
+PKG_VAR="${TRIM_PKGVAR:-${APP_ROOT}/var}"
+PKG_ETC="${TRIM_PKGETC:-${APP_ROOT}/etc}"
+PKG_HOME="${TRIM_PKGHOME:-${APP_ROOT}/home}"
+APP_USER="${TRIM_RUN_USERNAME:-${TRIM_USERNAME:-flux-music}}"
+APP_GROUP="${TRIM_GROUPNAME:-${APP_USER}}"
+
+# shellcheck source=config_lib.sh
+. "$(dirname "$0")/config_lib.sh"
+
+warn() {
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+        printf '%s\n' "$1" > "${TRIM_TEMP_LOGFILE}" 2>/dev/null || true
+    fi
+    printf '%s\n' "$1" >&2
+}
+
+CONFIG_RAW="$(trim_value "${wizard_config_path:-}")"
+MUSIC_RAW="$(trim_value "${wizard_music_path:-}")"
+ADMIN_USER="$(trim_value "${wizard_admin_username:-}")"
+ADMIN_PASS="${wizard_admin_password:-}"
+
+if PROBLEM="$(admin_username_problem "${ADMIN_USER}")"; then
+    warn "${PROBLEM}"
+    exit 1
+fi
+if PROBLEM="$(admin_password_problem "${ADMIN_PASS}")"; then
+    warn "${PROBLEM}"
+    exit 1
+fi
+
+if [ -z "${MUSIC_RAW}" ]; then
+    # This hook may run when the settings page is opened, before the user has
+    # typed anything. Leave the page usable; config_callback enforces the
+    # required music path when the form is actually submitted.
+    exit 0
+fi
+
+CONFIG_PATH="$(resolve_config_path "${CONFIG_RAW}")"
+MUSIC_PATH="$(resolve_music_path "${MUSIC_RAW}")"
+
+if ! path_is_safe "${CONFIG_PATH}" || [ "${CONFIG_PATH}" = "/" ] || [ -d "${CONFIG_PATH}" ]; then
+    warn "配置文件路径无效：${CONFIG_PATH}"
+    exit 1
+fi
+if ! path_is_safe "${MUSIC_PATH}" || [ "${MUSIC_PATH}" = "/" ]; then
+    warn "音乐库路径无效：${MUSIC_PATH}"
+    exit 1
+fi
+
+# Normalize lexical ".." without requiring the target to exist yet.
+CONFIG_PATH="$(readlink -m "${CONFIG_PATH}" 2>/dev/null || printf '%s' "${CONFIG_PATH}")"
+MUSIC_PATH="$(readlink -m "${MUSIC_PATH}" 2>/dev/null || printf '%s' "${MUSIC_PATH}")"
+
+CONFIG_PARENT="$(dirname "${CONFIG_PATH}")"
+if ! mkdir -p "${CONFIG_PARENT}" 2>/dev/null; then
+    warn "无法创建配置文件目录：${CONFIG_PARENT}"
+    exit 1
+fi
+if [ ! -w "${CONFIG_PARENT}" ]; then
+    warn "配置文件目录不可写：${CONFIG_PARENT}"
+    exit 1
+fi
+
+if ! mkdir -p "${MUSIC_PATH}" 2>/dev/null; then
+    warn "无法创建音乐库目录：${MUSIC_PATH}"
+    exit 1
+fi
+if [ ! -d "${MUSIC_PATH}" ] || [ ! -w "${MUSIC_PATH}" ]; then
+    warn "音乐库目录不可写：${MUSIC_PATH}"
+    exit 1
+fi
+
+# Newly-created app-private directories must be writable by the package user.
+if id "${APP_USER}" >/dev/null 2>&1; then
+    case "${MUSIC_PATH}" in
+        "${PKG_HOME}"/*|"${PKG_VAR}"/*)
+            chown "${APP_USER}:${APP_GROUP}" "${MUSIC_PATH}" 2>/dev/null || true
+            ;;
+    esac
+fi
+
+exit 0

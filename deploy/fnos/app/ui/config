@@ -1,0 +1,18 @@
+{
+  ".url": {
+    "flux-music.main": {
+      "noDisplay": false,
+      "allUsers": true,
+      "fileTypes": [],
+      "control": {
+        "accessPerm": "readonly"
+      },
+      "protocol": "http",
+      "title": "Flux Music",
+      "icon": "images/icon_{0}.png",
+      "type": "iframe",
+      "port": "3080",
+      "url": "/"
+    }
+  }
+}

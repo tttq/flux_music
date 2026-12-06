@@ -62,29 +62,34 @@ jobs:
         include:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            binary: music-downloader.exe
-            artifact: flux-music-windows-x86_64
+            binary: flux_music.exe
+            artifact: flux_music-windows-x86_64
             fnos_platform: ""
+            cross: false
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-            binary: music-downloader
-            artifact: flux-music-linux-x86_64
+            binary: flux_music
+            artifact: flux_music-linux-x86_64
             fnos_platform: x86
-          - os: ubuntu-22.04-arm
+            cross: false
+          - os: ubuntu-22.04
             target: aarch64-unknown-linux-gnu
-            binary: music-downloader
-            artifact: flux-music-linux-aarch64
+            binary: flux_music
+            artifact: flux_music-linux-aarch64
             fnos_platform: arm
+            cross: true
           - os: macos-15-intel
             target: x86_64-apple-darwin
-            binary: music-downloader
-            artifact: flux-music-macos-x86_64
+            binary: flux_music
+            artifact: flux_music-macos-x86_64
             fnos_platform: ""
+            cross: false
           - os: macos-15
             target: aarch64-apple-darwin
-            binary: music-downloader
-            artifact: flux-music-macos-aarch64
+            binary: flux_music
+            artifact: flux_music-macos-aarch64
             fnos_platform: ""
+            cross: false
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -94,8 +99,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
+      - name: Install ARM64 cross compiler
+        if: matrix.cross
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross
       - name: Build release binary
         shell: bash
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
         run: cargo build --release --locked --target "${{ matrix.target }}"
       - name: Package Windows zip
         if: runner.os == 'Windows'
@@ -103,7 +119,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force package | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.binary }}" "package/"
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.binary }}" "package/${{ matrix.binary }}"
           Copy-Item config.example.toml package/
           Copy-Item Readme.md package/
           if (Test-Path LICENSE) { Copy-Item LICENSE package/ }
@@ -111,10 +127,32 @@ jobs:
             '@echo off',
             'cd /d "%~dp0"',
             'if not exist config.toml copy config.example.toml config.toml >nul',
-            'music-downloader.exe --config config.toml',
-            'pause'
+            'flux_music.exe --config config.toml --background',
+            'if errorlevel 1 goto failed',
+            'echo 正在后台启动，12 秒后打开浏览器…',
+            'timeout /t 12 /nobreak >nul',
+            'start "" http://127.0.0.1:3080',
+            'exit /b 0',
+            ':failed',
+            'pause',
+            'exit /b 1'
           )
           $start | Set-Content -LiteralPath package/start.bat -Encoding ascii
+          $foreground = @(
+            '@echo off',
+            'cd /d "%~dp0"',
+            'if not exist config.toml copy config.example.toml config.toml >nul',
+            'flux_music.exe --config config.toml',
+            'pause'
+          )
+          $foreground | Set-Content -LiteralPath package/start-foreground.bat -Encoding ascii
+          $stop = @(
+            '@echo off',
+            'cd /d "%~dp0"',
+            'flux_music.exe --config config.toml --stop',
+            'pause'
+          )
+          $stop | Set-Content -LiteralPath package/stop.bat -Encoding ascii
           New-Item -ItemType Directory -Force dist | Out-Null
           Compress-Archive -Path "package/*" -DestinationPath "dist/${{ matrix.artifact }}.zip" -Force
       - name: Package Unix tarball
@@ -123,16 +161,22 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p package dist
-          cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" package/
+          cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" "package/${{ matrix.binary }}"
           cp config.example.toml Readme.md package/
           [ -f LICENSE ] && cp LICENSE package/ || true
           cat > package/start.sh <<'EOF'
           #!/bin/sh
           cd "$(dirname "$0")"
           [ -f config.toml ] || cp config.example.toml config.toml
-          exec ./music-downloader --config config.toml
+          exec ./flux_music --config config.toml
           EOF
-          chmod +x package/start.sh package/music-downloader
+          cat > package/start-background.sh <<'EOF'
+          #!/bin/sh
+          cd "$(dirname "$0")"
+          [ -f config.toml ] || cp config.example.toml config.toml
+          ./flux_music --config config.toml --background
+          EOF
+          chmod +x package/start.sh package/start-background.sh "package/${{ matrix.binary }}"
           tar -C package -czf "dist/${{ matrix.artifact }}.tar.gz" .
       - name: Upload release package
         uses: actions/upload-artifact@v4
@@ -179,7 +223,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 deploy/fnos/build.py \
-            --binary fnos-binary/music-downloader \
+            --binary fnos-binary/flux_music \
             --platform "${{ matrix.platform }}" \
             --version "${{ needs.meta.outputs.version }}" \
             --output dist/fnos \
@@ -187,7 +231,7 @@ jobs:
       - name: Upload FPK
         uses: actions/upload-artifact@v4
         with:
-          name: flux-music-fnos-${{ matrix.platform }}
+          name: flux_music-fnos-${{ matrix.platform }}
           path: dist/fnos/*.fpk
           if-no-files-found: error
 
@@ -199,6 +243,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: dist
+          pattern: flux_music-*
           merge-multiple: true
       - name: List release assets
         run: find dist -maxdepth 2 -type f -printf '%P  %s bytes\n' | sort

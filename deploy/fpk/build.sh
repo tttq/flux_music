@@ -37,6 +37,6 @@ docker buildx build \
 
 docker save "$IMAGE" -o "$BUILD/image.tar"
 
-OUT="$DIST/music-downloader_${VERSION}_${ARCH}.fpk"
+OUT="$DIST/flux_music_${VERSION}_${ARCH}.fpk"
 tar -C "$BUILD" -czf "$OUT" .
 echo "built $OUT"

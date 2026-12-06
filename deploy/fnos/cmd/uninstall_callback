@@ -1,0 +1,9 @@
+#!/bin/bash
+# fnOS keeps var/ and shares/ for data safety. Remove only the "configuration
+# completed" markers so a later reinstall asks for the music path again.
+set -u
+
+APP_ROOT="$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)"
+PKG_VAR="${TRIM_PKGVAR:-${APP_ROOT}/var}"
+rm -f "${PKG_VAR}/music_path" "${PKG_VAR}/config_path" 2>/dev/null || true
+exit 0

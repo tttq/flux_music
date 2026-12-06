@@ -114,7 +114,7 @@ fn matrix_panel(matrix: Option<&SourceTestMatrix>, source_count: usize) -> Strin
                 ));
             }
             format!(
-                r#"<div class="matrix-summary">最近测试 {time} · 可用 <strong>{usable}</strong> / {total} 个音源 · 按最高音质排序</div>
+                r#"<div class="matrix-summary">最近测试 {time} · 可用 <strong>{usable}</strong> / {total} 个音源 · 可用优先，按评分从高到低</div>
 <div class="table-scroll matrix-table"><table><thead><tr>{header}</tr></thead><tbody>{rows}</tbody></table></div>"#,
                 time = matrix.created_at.format("%m-%d %H:%M"),
                 usable = matrix.usable,
@@ -333,6 +333,29 @@ pub async fn test_all(cx: &Cx, Form(form): Form<TestAllForm>) -> Result<SeeOther
     ))
 }
 
+fn sorted_sources(sources: &[LxSource]) -> Vec<LxSource> {
+    let mut sources = sources.to_vec();
+    sources.sort_by(|left, right| {
+        let left_usable = left.is_usable();
+        let right_usable = right.is_usable();
+        right_usable
+            .cmp(&left_usable)
+            .then_with(|| {
+                if left_usable && right_usable {
+                    right
+                        .last_score
+                        .unwrap_or(f64::NEG_INFINITY)
+                        .total_cmp(&left.last_score.unwrap_or(f64::NEG_INFINITY))
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .then_with(|| left.name.cmp(&right.name))
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    sources
+}
+
 fn source_table(sources: &[LxSource]) -> String {
     if sources.is_empty() {
         return render::empty_state(
@@ -340,7 +363,7 @@ fn source_table(sources: &[LxSource]) -> String {
             "点击右上角“同步 pdone 仓库”，或在下方选择 JS 文件导入。",
         );
     }
-    let rows = sources
+    let rows = sorted_sources(sources)
         .iter()
         .map(|source| {
             let homepage = source
@@ -384,7 +407,8 @@ fn source_table(sources: &[LxSource]) -> String {
         })
         .collect::<String>();
     format!(
-        r#"<div class="table-scroll" style="margin-top:12px"><table><thead><tr><th>音源</th><th>状态</th><th>音质</th><th>版本</th><th>最近测试</th><th>操作</th></tr></thead><tbody>{rows}</tbody></table></div>"#
+        r#"<p class="muted small" style="margin:12px 0 0">排序规则：可用音源优先，按最近测试评分从高到低；未测试、不可用与已禁用音源置底。</p>
+<div class="table-scroll" style="margin-top:8px"><table><thead><tr><th>音源</th><th>状态</th><th>音质</th><th>版本</th><th>最近测试</th><th>操作</th></tr></thead><tbody>{rows}</tbody></table></div>"#
     )
 }
 fn redirect_error(error: impl std::fmt::Display) -> SeeOther {
@@ -776,5 +800,54 @@ pub async fn import(cx: &Cx, Form(form): Form<ImportForm>) -> Result<SeeOther> {
             )))
         }
         Err(error) => Ok(redirect_error(format!("导入失败：{error}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{SourceKind, SourceStatus};
+
+    fn source(name: &str, status: SourceStatus, score: Option<f64>) -> LxSource {
+        let now = chrono::Local::now();
+        LxSource {
+            id: name.to_string(),
+            name: name.to_string(),
+            version: "1.0.0".to_string(),
+            author: String::new(),
+            description: String::new(),
+            homepage: None,
+            kind: SourceKind::Repo,
+            status,
+            supported_qualities: Vec::new(),
+            script_path: String::new(),
+            script_hash: String::new(),
+            is_enabled: status != SourceStatus::Disabled,
+            last_tested_at: None,
+            last_score: score,
+            consecutive_failures: 0,
+            priority: 0,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn usable_sources_come_first_and_higher_scores_win() {
+        let sources = vec![
+            source("不可用高音质", SourceStatus::Unavailable, Some(99.0)),
+            source("可用低分", SourceStatus::Degraded, Some(61.0)),
+            source("可用高分", SourceStatus::Available, Some(93.0)),
+            source("禁用", SourceStatus::Disabled, Some(100.0)),
+            source("未测试", SourceStatus::Unknown, None),
+        ];
+        let sorted = sorted_sources(&sources);
+        let names = sorted
+            .iter()
+            .map(|source| source.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names[0], "可用高分");
+        assert_eq!(names[1], "可用低分");
+        assert!(sorted[2..].iter().all(|source| !source.is_usable()));
     }
 }

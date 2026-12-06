@@ -323,6 +323,28 @@ pub fn validate(config: &AppConfig) -> Result<()> {
     if !(1..=8).contains(&config.source_repo.max_concurrent_syncs) {
         return Err(AppError::config("音源并行同步数必须在 1 到 8 之间"));
     }
+    if config.fn_music.enabled {
+        let host = config.fn_music.effective_host_url();
+        let host = host.trim();
+        if host.is_empty() {
+            return Err(AppError::config(
+                "启用飞牛音乐同步时必须填写服务地址；当前不是飞牛系统，无法自动检测",
+            ));
+        }
+        if !host.starts_with("http://") && !host.starts_with("https://") {
+            return Err(AppError::config(
+                "飞牛音乐服务地址必须以 http:// 或 https:// 开头",
+            ));
+        }
+        if config.fn_music.username.trim().is_empty() || config.fn_music.password.is_empty() {
+            return Err(AppError::config("启用飞牛音乐同步时必须填写账号和密码"));
+        }
+    }
+    if !(1..=1440).contains(&config.fn_music.sync_interval_minutes) {
+        return Err(AppError::config(
+            "飞牛音乐自动同步间隔必须在 1 到 1440 分钟之间",
+        ));
+    }
     Ok(())
 }
 

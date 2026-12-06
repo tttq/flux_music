@@ -21,7 +21,9 @@ use crate::{
     config::{app_config::ResolvedPaths, loader::ConfigManager},
     core::{DownloadStatus, DownloadTask, Quality, StreamInfo, TaskStats, Track},
     download_engine::{
-        file_downloader::{download, DownloadSpec, ProgressSnapshot, SpeedLimiter},
+        file_downloader::{
+            discard_partial, download, DownloadSpec, ProgressSnapshot, SpeedLimiter,
+        },
         path_resolver,
         tag_writer::{write_cover, write_lyric, write_tags, TrackTags},
     },
@@ -31,6 +33,8 @@ use crate::{
     providers::manager::ProviderManager,
     storage::task_repo::{TaskQuery, TaskRepo},
 };
+
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Debug, Clone)]
 pub struct TaskEvent {
@@ -64,6 +68,31 @@ pub struct EnqueueOptions {
     pub start: bool,
 }
 
+/// A semaphore whose permit count follows the current settings without a
+/// restart. Replacing the semaphore is safe: tasks already downloading keep
+/// their old permit, while newly started tasks use the new limit.
+struct DynamicSemaphore {
+    limit: usize,
+    semaphore: Arc<Semaphore>,
+}
+
+impl DynamicSemaphore {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            semaphore: Arc::new(Semaphore::new(limit)),
+        }
+    }
+
+    fn for_limit(&mut self, limit: usize) -> Arc<Semaphore> {
+        if self.limit != limit {
+            self.limit = limit;
+            self.semaphore = Arc::new(Semaphore::new(limit));
+        }
+        self.semaphore.clone()
+    }
+}
+
 impl EnqueueOptions {
     pub fn new(playlist_name: impl Into<String>, quality: Quality) -> Self {
         Self {
@@ -86,7 +115,8 @@ pub struct DownloadEngine {
     events: broadcast::Sender<TaskEvent>,
     index: Arc<MusicIndex>,
     playlist_files: Option<Arc<PlaylistFiles>>,
-    semaphore: Arc<Semaphore>,
+    download_gate: Arc<Mutex<DynamicSemaphore>>,
+    resolve_gate: Arc<Mutex<DynamicSemaphore>>,
     cache: PlaybackCache,
 }
 
@@ -120,13 +150,47 @@ impl DownloadEngine {
             events,
             index,
             playlist_files,
-            semaphore: Arc::new(Semaphore::new(permits)),
+            download_gate: Arc::new(Mutex::new(DynamicSemaphore::new(permits))),
+            resolve_gate: Arc::new(Mutex::new(DynamicSemaphore::new(Self::resolve_permits(
+                permits,
+            )))),
             cache,
         })
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<TaskEvent> {
         self.events.subscribe()
+    }
+
+    /// Resolution is mostly waiting on remote scripts, so keep a few tracks
+    /// in flight to fill the download queue. Each track may start several
+    /// sandbox probes, so this is deliberately capped instead of following a
+    /// very large download concurrency setting.
+    fn resolve_permits(download_permits: usize) -> usize {
+        download_permits.clamp(2, 4)
+    }
+
+    fn gate_for(gate: &Mutex<DynamicSemaphore>, limit: usize) -> Arc<Semaphore> {
+        gate.lock().for_limit(limit)
+    }
+
+    async fn resolve_stream(
+        &self,
+        task: &DownloadTask,
+        cancel: &CancellationToken,
+        excluded_sources: &HashSet<String>,
+    ) -> Result<StreamInfo> {
+        let download_permits = self.config.snapshot().download.max_concurrent.max(1) as usize;
+        let gate = Self::gate_for(&self.resolve_gate, Self::resolve_permits(download_permits));
+        let _permit = tokio::select! {
+            _ = cancel.cancelled() => return Err(AppError::Cancelled),
+            permit = gate.acquire_owned() => {
+                permit.map_err(|_| AppError::internal("解析队列已关闭"))?
+            }
+        };
+        self.providers
+            .get_music_url_excluding(&task.track, task.quality, excluded_sources)
+            .await
     }
 
     pub fn task_repo(&self) -> &TaskRepo {
@@ -260,16 +324,22 @@ impl DownloadEngine {
     }
 
     async fn run_task(&self, mut task: DownloadTask, cancel: CancellationToken) {
-        let max_attempts = self
+        let configured_attempts = self
             .config
             .snapshot()
             .download
             .max_retries
-            .saturating_add(1);
+            .saturating_add(1) as usize;
+        // Ten-minute timeouts are expensive, but the user explicitly asked to
+        // keep trying other sources. Cap the loop by the number of distinct
+        // sources so a track cannot retry forever.
+        let max_attempts =
+            configured_attempts.max(self.providers.download_source_limit(&task.track));
+        let mut excluded_sources = HashSet::new();
         for attempt in 0..max_attempts {
-            task.attempts = attempt + 1;
+            task.attempts = attempt as u32 + 1;
             let _ = self.tasks.update(&task).await;
-            match self.attempt(&mut task, &cancel).await {
+            match self.attempt(&mut task, &cancel, &excluded_sources).await {
                 Ok(()) => break,
                 Err(AppError::Cancelled) => {
                     if self.paused.lock().contains(&task.id) {
@@ -285,16 +355,39 @@ impl DownloadEngine {
                     break;
                 }
                 Err(error) => {
-                    if attempt + 1 >= max_attempts {
+                    if let Some(source) = task.source_used.clone() {
+                        if source.starts_with("播放缓存") {
+                            // The cached file itself failed to copy. Do not
+                            // select the same cache entry again.
+                            excluded_sources.insert("__cache__".to_string());
+                        } else if source != "音乐索引" {
+                            // Official endpoints and LX scripts may expose the
+                            // same short key (for example "qq"). Namespace
+                            // them so a failed LX script does not disable the
+                            // official endpoint as well.
+                            let key = if source.eq_ignore_ascii_case("qq")
+                                || source.eq_ignore_ascii_case("netease")
+                            {
+                                format!("official:{source}")
+                            } else {
+                                format!("lx:{source}")
+                            };
+                            excluded_sources.insert(key);
+                        }
+                    }
+                    let no_source_left = error.user_message().contains("没有可用的音源")
+                        || error.user_message().contains("没有可用的 LX 音源");
+                    if attempt + 1 >= max_attempts || no_source_left {
                         task.fail(error.user_message());
                         let _ = self.tasks.update(&task).await;
                         break;
                     }
                     task.status = DownloadStatus::Pending;
                     task.error = Some(format!(
-                        "第 {} 次尝试失败：{}，准备重试",
+                        "第 {} 次尝试失败：{}；已换源，准备重试（{} 个音源已排除）",
                         attempt + 1,
-                        error.user_message()
+                        error.user_message(),
+                        excluded_sources.len()
                     ));
                     let _ = self.tasks.update(&task).await;
                     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -306,10 +399,16 @@ impl DownloadEngine {
         let _ = self.events.send(TaskEvent::from_task(&task));
     }
 
-    async fn attempt(&self, task: &mut DownloadTask, cancel: &CancellationToken) -> Result<()> {
+    async fn attempt(
+        &self,
+        task: &mut DownloadTask,
+        cancel: &CancellationToken,
+        excluded_sources: &HashSet<String>,
+    ) -> Result<()> {
         if cancel.is_cancelled() || self.paused.lock().contains(&task.id) {
             return Err(AppError::Cancelled);
         }
+        let previous_source = task.source_used.clone();
         task.status = DownloadStatus::Resolving;
         task.error = None;
         task.started_at = Some(chrono::Local::now());
@@ -326,7 +425,11 @@ impl DownloadEngine {
             return Ok(());
         }
 
-        let cached = self.cache.ready(&task.track, task.quality);
+        let cached = if excluded_sources.contains("__cache__") {
+            None
+        } else {
+            self.cache.ready(&task.track, task.quality)
+        };
         let cached_path = cached.as_ref().map(|entry| entry.path.clone());
         let stream = match &cached {
             Some(entry) => StreamInfo::new(
@@ -336,11 +439,7 @@ impl DownloadEngine {
             )
             .with_ext(entry.ext.clone())
             .with_size(entry.size),
-            None => {
-                self.providers
-                    .get_music_url(&task.track, task.quality)
-                    .await?
-            }
+            None => self.resolve_stream(task, cancel, excluded_sources).await?,
         };
         if cancel.is_cancelled() {
             return Err(AppError::Cancelled);
@@ -366,6 +465,15 @@ impl DownloadEngine {
         // 甚至不支持 rename/copy_file_range。所有下载、分片合并和标签写入
         // 都先在本机应用数据目录完成，最后再顺序复制到音乐库。
         let staging = staging_path(&paths, task, &destination);
+        let part = part_path(&staging);
+        if previous_source
+            .as_deref()
+            .is_some_and(|previous| previous != stream.source)
+        {
+            // A different source may return different bytes/CDN layout. Never
+            // resume a .part file that was produced by the previous source.
+            discard_partial(&part).await;
+        }
 
         // The provider may have downgraded the stream.  If that exact quality
         // was already indexed while we were resolving, finish immediately.
@@ -403,9 +511,13 @@ impl DownloadEngine {
             return Ok(());
         }
 
+        let download_gate = Self::gate_for(
+            &self.download_gate,
+            config.download.max_concurrent.max(1) as usize,
+        );
         let _permit = tokio::select! {
             _ = cancel.cancelled() => return Err(AppError::Cancelled),
-            permit = self.semaphore.acquire() => permit.map_err(|_| AppError::internal("下载队列已关闭"))?,
+            permit = download_gate.acquire_owned() => permit.map_err(|_| AppError::internal("下载队列已关闭"))?,
         };
 
         if config.download.archive_max_mb > 0 {
@@ -455,7 +567,7 @@ impl DownloadEngine {
         if let Some(parent) = staging.parent() {
             fs::create_dir_all(parent).await?;
         }
-        let mut spec = DownloadSpec::new(&stream.url, staging.clone(), part_path(&staging))
+        let mut spec = DownloadSpec::new(&stream.url, staging.clone(), part.clone())
             .with_headers(stream.headers.clone())
             .with_expected_size(stream.size_bytes)
             .with_speed_limit(config.download.max_speed_per_task)
@@ -498,7 +610,21 @@ impl DownloadEngine {
             })
         };
 
-        let download_result = download(&self.client, &spec, cancel, Some(progress_fn)).await;
+        let download_result = tokio::select! {
+            _ = cancel.cancelled() => Err(AppError::Cancelled),
+            result = tokio::time::timeout(
+                DOWNLOAD_TIMEOUT,
+                download(&self.client, &spec, cancel, Some(progress_fn)),
+            ) => match result {
+                Ok(result) => result,
+                Err(_) => {
+                    discard_partial(&part).await;
+                    Err(AppError::download_timeout(
+                        "单次下载超过 10 分钟，已丢弃半成品，准备重新解析音源",
+                    ))
+                }
+            },
+        };
         let _ = updater.await;
         let outcome = download_result?;
 
@@ -910,6 +1036,13 @@ impl DownloadEngine {
             if let Some(token) = self.cancels.lock().remove(&uuid) {
                 token.cancel();
             }
+            if task.status.is_terminal() {
+                if let Ok(paths) = self.config.resolved_paths() {
+                    // Remove only this task's staging/partial files. Completed
+                    // audio in the library is never touched.
+                    cleanup_task_cache(&paths, &task).await;
+                }
+            }
             deleted += self.tasks.delete(id).await?;
         }
         Ok(deleted)
@@ -917,6 +1050,39 @@ impl DownloadEngine {
 
     pub async fn stats(&self) -> Result<TaskStats> {
         self.tasks.stats().await
+    }
+
+    /// Removes every task in a terminal status. Files in the music library are
+    /// never deleted; failed tasks also lose their stored error and partial
+    /// staging data.
+    pub async fn delete_terminal(&self, status: &str) -> Result<u64> {
+        if !matches!(status, "completed" | "failed" | "skipped" | "cancelled") {
+            return Err(AppError::bad_request("只能删除已结束的任务"));
+        }
+        let mut deleted = 0;
+        for _ in 0..100 {
+            let tasks = self
+                .tasks
+                .list(&TaskQuery {
+                    status: Some(status.to_string()),
+                    limit: 1_000,
+                    ..Default::default()
+                })
+                .await?;
+            if tasks.is_empty() {
+                break;
+            }
+            let page_len = tasks.len();
+            let ids = tasks
+                .iter()
+                .map(|task| task.id.to_string())
+                .collect::<Vec<_>>();
+            deleted += self.delete_tasks(&ids).await?;
+            if page_len < 1_000 {
+                break;
+            }
+        }
+        Ok(deleted)
     }
 
     pub async fn clear_finished(&self) -> Result<u64> {
@@ -1015,6 +1181,26 @@ mod tests {
     async fn test_index() -> Arc<MusicIndex> {
         let db = Database::connect_memory().await.unwrap();
         Arc::new(MusicIndex::new(MusicIndexRepo::new(db)))
+    }
+
+    #[test]
+    fn concurrency_limit_change_rebuilds_the_gate() {
+        let mut gate = DynamicSemaphore::new(4);
+        let four = gate.for_limit(4);
+        assert_eq!(four.available_permits(), 4);
+
+        let eight = gate.for_limit(8);
+        assert_eq!(eight.available_permits(), 8);
+        assert!(!Arc::ptr_eq(&four, &eight));
+    }
+
+    #[test]
+    fn download_timeout_is_ten_minutes() {
+        assert_eq!(DOWNLOAD_TIMEOUT, Duration::from_secs(10 * 60));
+        assert_eq!(
+            AppError::download_timeout("超时").user_message(),
+            "下载超时：超时"
+        );
     }
 
     #[derive(Debug, Clone)]
@@ -1139,6 +1325,74 @@ mod tests {
         config.download.max_retries = 0;
         config.download.skip_existing = true;
         Arc::new(ConfigManager::new(dir.join("config.toml"), config))
+    }
+
+    #[tokio::test]
+    async fn deleting_terminal_tasks_keeps_completed_audio_and_clears_failed_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = temp_config(dir.path());
+        let paths = config.resolved_paths().unwrap();
+        let repo = TaskRepo::new(Database::connect_memory().await.unwrap());
+        let engine = DownloadEngine::new(
+            config,
+            repo.clone(),
+            Arc::new(ProviderManager::new(vec![], None, Duration::ZERO)),
+            Client::new(),
+            PlaybackCache::new(dir.path().join("cache")),
+            test_index().await,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let completed_file = dir.path().join("downloads/keep.wav");
+        std::fs::create_dir_all(completed_file.parent().unwrap()).unwrap();
+        std::fs::write(&completed_file, b"published audio").unwrap();
+        let mut completed = DownloadTask::new(
+            "batch",
+            "已完成歌单",
+            Track::new("1", MusicPlatform::Netease, "保留文件", "歌手"),
+            Quality::Lossless,
+            None,
+        );
+        completed.finish(DownloadStatus::Completed {
+            path: completed_file.to_string_lossy().to_string(),
+            size: 15,
+        });
+        repo.insert(&completed).await.unwrap();
+
+        let mut failed = DownloadTask::new(
+            "batch",
+            "失败歌单",
+            Track::new("2", MusicPlatform::Netease, "失败歌曲", "歌手"),
+            Quality::Lossless,
+            None,
+        );
+        failed.fail("下载超时：单次下载超过 10 分钟");
+        repo.insert(&failed).await.unwrap();
+
+        let failed_cache = paths.download_cache_dir.join(failed.id.to_string());
+        let part = failed_cache.join(".audio.mp3.part");
+        let segments = failed_cache.join(".audio.mp3.part.segments");
+        std::fs::create_dir_all(&segments).unwrap();
+        std::fs::write(&part, b"partial").unwrap();
+        std::fs::write(segments.join("seg-000"), b"segment").unwrap();
+
+        assert_eq!(engine.delete_terminal("failed").await.unwrap(), 1);
+        assert!(repo.get(&failed.id.to_string()).await.unwrap().is_none());
+        assert!(
+            !failed_cache.exists(),
+            "failed task cache should be removed"
+        );
+        assert!(
+            repo.get(&completed.id.to_string()).await.unwrap().is_some(),
+            "completed task must not be deleted by the failed cleanup"
+        );
+
+        assert_eq!(engine.delete_terminal("completed").await.unwrap(), 1);
+        assert!(repo.get(&completed.id.to_string()).await.unwrap().is_none());
+        assert!(completed_file.exists(), "completed audio must be kept");
+        assert!(engine.delete_terminal("pending").await.is_err());
     }
 
     #[tokio::test]

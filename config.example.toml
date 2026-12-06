@@ -36,6 +36,7 @@ filename_template = "{title}"
 sanitize_filename = true
 
 [download]
+# 并发下载任务数；修改后新任务立即生效，单曲解析会并行探测音源
 max_concurrent = 4
 max_speed_per_task = 0
 default_quality = "lossless"
@@ -76,4 +77,16 @@ user_agents = [
   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0 Safari/537.36",
 ]
 max_redirects = 8
+
+
+[fn_music]
+# 飞牛音乐歌单同步。飞牛不会自动扫描 .m3u，启用后通过其 /music/api/v1 创建并更新歌单。
+# 运行在飞牛系统时，host_url 留空会自动使用本机 http://127.0.0.1:5666。
+enabled = false
+host_url = ""
+username = ""
+password = ""
+auto_sync = false
+sync_interval_minutes = 10
+accept_invalid_certs = true
 

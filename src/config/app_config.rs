@@ -24,6 +24,10 @@ pub struct AppConfig {
     pub download: DownloadConfig,
     pub source_repo: SourceRepoConfig,
     pub network: NetworkConfig,
+    /// Optional integration with the fnOS Music server.  When enabled, Flux
+    /// Music mirrors its local playlists through fnOS Music's own API instead
+    /// of relying on the media server to scan `.m3u` files.
+    pub fn_music: FnMusicConfig,
 }
 
 impl Default for AppConfig {
@@ -46,6 +50,7 @@ impl Default for AppConfig {
             download: DownloadConfig::default(),
             source_repo: SourceRepoConfig::default(),
             network: NetworkConfig::default(),
+            fn_music: FnMusicConfig::default(),
         }
     }
 }
@@ -258,6 +263,61 @@ impl Default for SourceRepoConfig {
             max_consecutive_failures: 3,
             max_concurrent_syncs: 4,
         }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct FnMusicConfig {
+    /// Enables the optional fnOS Music playlist mirror.
+    pub enabled: bool,
+    /// fnOS base URL, for example `http://192.168.1.10:5666`.
+    pub host_url: String,
+    pub username: String,
+    /// Plain text only in the local TOML, matching the Web login setting.
+    pub password: String,
+    /// Mirror local playlists periodically even without pressing a button.
+    pub auto_sync: bool,
+    /// Minutes between automatic sync passes.
+    pub sync_interval_minutes: u64,
+    /// fnOS commonly uses a self-signed certificate on the LAN.
+    pub accept_invalid_certs: bool,
+}
+
+impl Default for FnMusicConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            host_url: String::new(),
+            username: String::new(),
+            password: String::new(),
+            auto_sync: false,
+            sync_interval_minutes: 10,
+            accept_invalid_certs: true,
+        }
+    }
+}
+
+impl FnMusicConfig {
+    /// The configured URL, or the loopback Music API when Flux runs on fnOS
+    /// and the field was left empty.  Keeping the field empty means the
+    /// detected value follows the host instead of being frozen into TOML.
+    pub fn effective_host_url(&self) -> String {
+        let configured = self.host_url.trim();
+        if !configured.is_empty() {
+            configured.to_string()
+        } else {
+            super::fnos::default_music_url()
+                .unwrap_or_default()
+                .to_string()
+        }
+    }
+
+    pub fn is_configured(&self) -> bool {
+        self.enabled
+            && !self.effective_host_url().is_empty()
+            && !self.username.trim().is_empty()
+            && !self.password.is_empty()
     }
 }
 

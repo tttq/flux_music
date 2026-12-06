@@ -1,12 +1,16 @@
 //! Provider selection, account rotation and multi-source fallback.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
+use futures_util::{
+    future::BoxFuture,
+    stream::{FuturesUnordered, StreamExt},
+};
 use parking_lot::{Mutex, RwLock};
 
 use crate::{
@@ -315,13 +319,24 @@ impl ProviderManager {
         tracks
     }
 
-    fn lx_sources_for(&self, track: &Track) -> Vec<Arc<LxMusicSource>> {
+    fn lx_sources_for(
+        &self,
+        track: &Track,
+        excluded_sources: &HashSet<String>,
+    ) -> Vec<Arc<LxMusicSource>> {
         let sources = self.lx_sources();
         let mut preferred = Vec::new();
         let mut rest = Vec::new();
         let aliases = lx_source_keys(track.platform);
         for source in sources {
             if !source.supports_music_url() {
+                continue;
+            }
+            if excluded_sources.iter().any(|value| {
+                let value = value.strip_prefix("lx:").unwrap_or(value);
+                value.eq_ignore_ascii_case(&source.source_key)
+                    || value.eq_ignore_ascii_case(&source.id)
+            }) {
                 continue;
             }
             let key_matches = track
@@ -340,6 +355,12 @@ impl ProviderManager {
         preferred.sort_by_key(|source| std::cmp::Reverse(source_quality(source)));
         rest.sort_by_key(|source| std::cmp::Reverse(source_quality(source)));
         preferred.extend(rest);
+        // A single script usually exposes several source keys (wy, tx, kg…).
+        // For one track only the key matching its platform is meaningful; the
+        // other keys would run the same script again and mostly just add
+        // timeouts. Keep the first (preferred) key per script.
+        let mut seen_scripts = HashSet::new();
+        preferred.retain(|source| seen_scripts.insert(source.id.clone()));
         preferred
     }
 
@@ -354,13 +375,37 @@ impl ProviderManager {
         Some(stream)
     }
 
+    /// One LX source probe. Running a script needs a QuickJS runtime, so the
+    /// caller keeps only a small window of these futures in flight instead of
+    /// starting one runtime per source key (which can be dozens).
+    fn lx_probe(
+        source: Arc<LxMusicSource>,
+        track: Track,
+        candidate: Quality,
+        label: String,
+    ) -> BoxFuture<'static, (String, Result<StreamInfo>)> {
+        Box::pin(async move {
+            let result = match tokio::time::timeout(
+                Duration::from_secs(8),
+                source.get_music_url(&track, candidate),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => Err(AppError::provider("取链超时")),
+            };
+            (label, result)
+        })
+    }
+
     async fn resolve_lx_track(
         &self,
         track: &Track,
         quality: Quality,
         allow_deep_fallback: bool,
+        excluded_sources: &HashSet<String>,
     ) -> Result<StreamInfo> {
-        let sources = self.lx_sources_for(track);
+        let sources = self.lx_sources_for(track, excluded_sources);
         if sources.is_empty() {
             return Err(AppError::provider("没有可用的 LX 音源"));
         }
@@ -368,51 +413,46 @@ impl ProviderManager {
         // Try every source at the highest requested quality first. Only when
         // no source can provide it do we downgrade, so we never settle for a
         // lower bitrate from the first source while another source has FLAC.
+        //
+        // Sources are independent sandboxes, so probing a small window of
+        // them concurrently turns a worst case of N × 8s into a few
+        // timeouts. The first source that returns the requested quality wins
+        // immediately; if it fails, the next source starts without waiting
+        // for the rest of the window.
+        const MAX_PARALLEL_SOURCE_PROBES: usize = 6;
         for candidate in quality_chain_mode(quality, self.allow_downgrade, allow_deep_fallback) {
-            for source in &sources {
-                if !source.supported_qualities.is_empty()
-                    && !source.supported_qualities.contains(&candidate)
-                {
-                    continue;
-                }
-                match tokio::time::timeout(
-                    Duration::from_secs(8),
-                    source.get_music_url(track, candidate),
-                )
-                .await
-                {
-                    Ok(Ok(stream)) => {
-                        let stream = match Self::resolved_stream(stream, candidate) {
-                            Some(stream) => stream,
-                            None => {
-                                errors.push(format!(
-                                    "{} {}：实际音质低于目标",
-                                    source.source_key,
-                                    candidate.label()
-                                ));
-                                continue;
+            let mut eligible = sources
+                .iter()
+                .filter(|source| {
+                    source.supported_qualities.is_empty()
+                        || source.supported_qualities.contains(&candidate)
+                })
+                .cloned();
+            let mut pending: FuturesUnordered<BoxFuture<'static, (String, Result<StreamInfo>)>> =
+                FuturesUnordered::new();
+            for source in eligible.by_ref().take(MAX_PARALLEL_SOURCE_PROBES) {
+                let label = format!("{} {}", source.source_key, candidate.label());
+                pending.push(Self::lx_probe(source, track.clone(), candidate, label));
+            }
+
+            while let Some((label, result)) = pending.next().await {
+                match result {
+                    Ok(stream) => match Self::resolved_stream(stream, candidate) {
+                        Some(stream) => {
+                            if !self.probe_streams || self.probe_stream(&stream).await {
+                                return Ok(stream);
                             }
-                        };
-                        if !self.probe_streams || self.probe_stream(&stream).await {
-                            return Ok(stream);
+                            errors.push(format!("{label}：地址不可访问"));
                         }
-                        errors.push(format!(
-                            "{} {}：地址不可访问",
-                            source.source_key,
-                            candidate.label()
-                        ));
+                        None => errors.push(format!("{label}：实际音质低于目标")),
+                    },
+                    Err(error) => {
+                        errors.push(format!("{label}：{}", error.user_message()));
                     }
-                    Ok(Err(error)) => errors.push(format!(
-                        "{} {}：{}",
-                        source.source_key,
-                        candidate.label(),
-                        error.user_message()
-                    )),
-                    Err(_) => errors.push(format!(
-                        "{} {}：取链超时",
-                        source.source_key,
-                        candidate.label()
-                    )),
+                }
+                if let Some(source) = eligible.next() {
+                    let label = format!("{} {}", source.source_key, candidate.label());
+                    pending.push(Self::lx_probe(source, track.clone(), candidate, label));
                 }
             }
         }
@@ -427,11 +467,12 @@ impl ProviderManager {
         track: &Track,
         quality: Quality,
         allow_deep_fallback: bool,
+        excluded_sources: &HashSet<String>,
     ) -> Result<StreamInfo> {
         // Most LX scripts only implement `musicUrl`; the original platform
         // payload is enough for them to resolve the URL without searching.
         if let Ok(stream) = self
-            .resolve_lx_track(track, quality, allow_deep_fallback)
+            .resolve_lx_track(track, quality, allow_deep_fallback, excluded_sources)
             .await
         {
             return Ok(stream);
@@ -458,7 +499,7 @@ impl ProviderManager {
         let mut errors = Vec::new();
         for candidate in ordered {
             match self
-                .resolve_lx_track(&candidate, quality, allow_deep_fallback)
+                .resolve_lx_track(&candidate, quality, allow_deep_fallback, excluded_sources)
                 .await
             {
                 Ok(stream) => return Ok(stream),
@@ -482,7 +523,9 @@ impl ProviderManager {
                 return Some(source.clone());
             }
         }
-        self.lx_sources_for(track).into_iter().next()
+        self.lx_sources_for(track, &HashSet::new())
+            .into_iter()
+            .next()
     }
 
     async fn resolve_official(
@@ -548,7 +591,27 @@ impl ProviderManager {
     }
 
     pub async fn get_music_url(&self, track: &Track, quality: Quality) -> Result<StreamInfo> {
-        self.get_music_url_mode(track, quality, false).await
+        self.get_music_url_mode(track, quality, false, &HashSet::new())
+            .await
+    }
+
+    /// Download retries use this variant so a source that already produced a
+    /// stalled stream is skipped instead of being selected again.
+    pub async fn get_music_url_excluding(
+        &self,
+        track: &Track,
+        quality: Quality,
+        excluded_sources: &HashSet<String>,
+    ) -> Result<StreamInfo> {
+        self.get_music_url_mode(track, quality, false, excluded_sources)
+            .await
+    }
+
+    /// Number of distinct download sources (official + one key per LX script)
+    /// available for a track. The scheduler uses it as the upper bound when a
+    /// 10-minute download timeout forces a fresh resolution.
+    pub fn download_source_limit(&self, track: &Track) -> usize {
+        self.lx_sources_for(track, &HashSet::new()).len() + 2
     }
 
     /// Playback may fall through every quality when the requested one is not
@@ -613,7 +676,10 @@ impl ProviderManager {
             }
         }
 
-        match self.resolve_lx_fallback(track, quality, true).await {
+        match self
+            .resolve_lx_fallback(track, quality, true, &HashSet::new())
+            .await
+        {
             Ok(stream) => return Ok(stream),
             Err(error) => errors.push(format!("LX 音源：{}", error.user_message())),
         }
@@ -674,10 +740,11 @@ impl ProviderManager {
         track: &Track,
         quality: Quality,
         allow_deep_fallback: bool,
+        excluded_sources: &HashSet<String>,
     ) -> Result<StreamInfo> {
         if track.platform == MusicPlatform::Lx {
             return self
-                .resolve_lx_track(track, quality, allow_deep_fallback)
+                .resolve_lx_track(track, quality, allow_deep_fallback, excluded_sources)
                 .await;
         }
 
@@ -692,7 +759,7 @@ impl ProviderManager {
         // Only a paid VIP account outranks lossless LX sources. A normal
         // logged-in account still uses its cookie as a fallback, but LX is
         // attempted first so playback is not limited to the account's tier.
-        if vip {
+        if vip && !official_source_excluded(track.platform, excluded_sources) {
             if let (Some(provider), Some(lease)) = (provider.as_ref(), lease.as_ref()) {
                 match self
                     .resolve_official(provider, track, quality, Some(lease), allow_deep_fallback)
@@ -710,7 +777,7 @@ impl ProviderManager {
         }
 
         match self
-            .resolve_lx_fallback(track, quality, allow_deep_fallback)
+            .resolve_lx_fallback(track, quality, allow_deep_fallback, excluded_sources)
             .await
         {
             Ok(stream) => return Ok(stream),
@@ -719,7 +786,7 @@ impl ProviderManager {
 
         // Non-VIP accounts and anonymous playback fall back to the official
         // endpoint. VIP was already attempted above, so avoid a second try.
-        if !vip {
+        if !vip && !official_source_excluded(track.platform, excluded_sources) {
             if let Some(provider) = provider {
                 match self
                     .resolve_official(
@@ -963,6 +1030,18 @@ fn same_song(left: &Track, right: &Track) -> bool {
         return false;
     }
     true
+}
+
+fn official_source_excluded(platform: MusicPlatform, excluded_sources: &HashSet<String>) -> bool {
+    let official = match platform {
+        MusicPlatform::Netease => "netease",
+        MusicPlatform::QQMusic => "qq",
+        MusicPlatform::Lx => return false,
+    };
+    excluded_sources.iter().any(|value| {
+        value.eq_ignore_ascii_case(official)
+            || value.eq_ignore_ascii_case(&format!("official:{official}"))
+    })
 }
 
 fn lx_source_keys(platform: MusicPlatform) -> &'static [&'static str] {
@@ -1229,6 +1308,42 @@ mod tests {
         )
     }
 
+    fn slow_lx_source(id: &str, key: &str, delay_ms: u64) -> Arc<LxMusicSource> {
+        let script = format!(
+            r#"
+            const {{ EVENT_NAMES, on }} = globalThis.lx;
+            on(EVENT_NAMES.request, ({{ action }}) => {{
+                if (action === 'musicUrl') {{
+                    const start = Date.now();
+                    while (Date.now() - start < {delay_ms}) {{}}
+                }}
+                return null;
+            }});
+            "#
+        );
+        let runtime = LxRuntime::with_timeout(
+            &crate::config::app_config::NetworkConfig::default(),
+            Duration::from_secs(4),
+        )
+        .unwrap();
+        Arc::new(
+            LxMusicSource::new(
+                id,
+                id,
+                script,
+                ScriptRuntimeInfo {
+                    id: id.to_string(),
+                    name: id.to_string(),
+                    ..Default::default()
+                },
+                Arc::new(runtime),
+                key,
+                Quality::all().to_vec(),
+            )
+            .with_actions(vec!["musicUrl".to_string()]),
+        )
+    }
+
     fn lx_search_source(key: &str, found_id: &str, url: &str) -> Arc<LxMusicSource> {
         let script = format!(
             r#"
@@ -1295,6 +1410,60 @@ mod tests {
             .unwrap();
         assert_eq!(stream.url, "https://example.com/good.flac");
         assert_eq!(stream.source, "wy");
+    }
+
+    #[tokio::test]
+    async fn lx_sources_are_probed_in_parallel() {
+        let manager = ProviderManager::new(vec![], None, Duration::ZERO);
+        manager.set_lx_sources(vec![
+            slow_lx_source("slow", "wy", 1_200),
+            lx_source("fast", "wy", Some("https://example.com/fast.flac")),
+        ]);
+        let track = Track::new("1", MusicPlatform::Netease, "晴天", "周杰伦");
+        let started = Instant::now();
+        let stream = manager
+            .get_music_url(&track, Quality::Lossless)
+            .await
+            .unwrap();
+        assert_eq!(stream.url, "https://example.com/fast.flac");
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "并行解析等待了 {:?}，说明仍在按音源串行探测",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn lx_resolution_keeps_one_key_per_script() {
+        let manager = ProviderManager::new(vec![], None, Duration::ZERO);
+        manager.set_lx_sources(vec![
+            lx_source("same-script", "wy", None),
+            lx_source("same-script", "tx", None),
+            lx_source("other-script", "wy", None),
+        ]);
+        let track = Track::new("1", MusicPlatform::Netease, "晴天", "周杰伦");
+        let sources = manager.lx_sources_for(&track, &HashSet::new());
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0].source_key, "wy");
+        assert_eq!(sources[1].source_key, "wy");
+    }
+
+    #[test]
+    fn official_and_lx_exclusions_do_not_cross_disable() {
+        let manager = ProviderManager::new(vec![], None, Duration::ZERO);
+        manager.set_lx_sources(vec![lx_source("qq-script", "qq", None)]);
+        let track = Track::new("1", MusicPlatform::QQMusic, "晴天", "周杰伦");
+
+        let official_only = HashSet::from(["official:qq".to_string()]);
+        assert_eq!(manager.lx_sources_for(&track, &official_only).len(), 1);
+        assert!(official_source_excluded(
+            MusicPlatform::QQMusic,
+            &official_only
+        ));
+
+        let lx_only = HashSet::from(["lx:qq".to_string()]);
+        assert!(manager.lx_sources_for(&track, &lx_only).is_empty());
+        assert!(!official_source_excluded(MusicPlatform::QQMusic, &lx_only));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! 音乐批量下载系统核心库。
 //!
-//! 该 crate 同时提供可执行程序 `music-downloader` 与可供测试/二次开发的库。
+//! 该 crate 同时提供可执行程序 `flux_music` 与可供测试/二次开发的库。
 
 pub mod accounts;
 pub mod app;

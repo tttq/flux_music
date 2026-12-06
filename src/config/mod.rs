@@ -1,6 +1,7 @@
 //! Configuration subsystem: model, loader and path helpers.
 
 pub mod app_config;
+pub mod fnos;
 pub mod loader;
 pub mod paths;
 pub mod source_repo;

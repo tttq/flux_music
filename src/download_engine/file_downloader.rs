@@ -433,7 +433,8 @@ async fn try_segmented_download(
         resumed_from += existing;
     }
 
-    let progress_task = spawn_segment_progress(progress.clone(), downloaded.clone(), total);
+    let progress_task =
+        spawn_segment_progress(progress.clone(), downloaded.clone(), total).map(AbortOnDrop);
     let runtime = SegmentRuntime {
         total,
         downloaded,
@@ -446,7 +447,7 @@ async fn try_segmented_download(
         .map(|segment| download_segment(client, spec, *segment, &dir, &child, &runtime));
     let results = join_all(futures).await;
     if let Some(task) = progress_task {
-        task.abort();
+        task.0.abort();
     }
 
     let mut unsupported = false;
@@ -542,6 +543,13 @@ fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
         Some(total.trim().parse().ok()?)
     };
     Some((start, end, total))
+}
+
+/// Drops a partial file and its segmented-download directory. Used when a
+/// timeout or a different source makes resuming unsafe.
+pub async fn discard_partial(part: &Path) {
+    let _ = fs::remove_file(part).await;
+    let _ = fs::remove_dir_all(segment_dir(part)).await;
 }
 
 fn segment_dir(part: &Path) -> PathBuf {
@@ -694,6 +702,16 @@ async fn merge_segments(segments: &[Segment], dir: &Path, part: &Path, total: u6
         )));
     }
     Ok(merged)
+}
+
+/// Aborts the progress reporter when the enclosing download future is dropped
+/// (for example by the ten-minute timeout in the task scheduler).
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 fn spawn_segment_progress(
@@ -929,5 +947,23 @@ mod tests {
             .unwrap();
         assert!(outcome.skipped);
         assert_eq!(outcome.size, 5);
+    }
+
+    #[tokio::test]
+    async fn discarding_partial_removes_part_and_segments_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join(".song.mp3.part");
+        let segments = segment_dir(&part);
+        let published = dir.path().join("song.mp3");
+        std::fs::create_dir_all(&segments).unwrap();
+        std::fs::write(&part, b"partial").unwrap();
+        std::fs::write(segments.join("seg-000"), b"segment").unwrap();
+        std::fs::write(&published, b"published").unwrap();
+
+        discard_partial(&part).await;
+
+        assert!(!part.exists());
+        assert!(!segments.exists());
+        assert_eq!(std::fs::read(&published).unwrap(), b"published");
     }
 }

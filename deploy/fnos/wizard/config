@@ -1,0 +1,14 @@
+[
+  {
+    "stepTitle": "Flux Music 设置",
+    "items": [
+      {"type":"tips","helpText":"安装程序已自动生成完整配置文件。首次安装请确认音乐库路径并设置管理员密码，保存后应用才会启动；启动后可在 Flux Music 的 Web「系统设置」中编辑完整配置。"},
+      {"type":"text","field":"wizard_config_path","label":"配置文件路径","initValue":"config.toml","rules":[{"required":true,"message":"请填写配置文件路径"}]},
+      {"type":"text","field":"wizard_music_path","label":"音乐库路径","initValue":"shares/flux-music","rules":[{"required":true,"message":"请填写音乐库路径"}]},
+      {"type":"tips","helpText":"管理员账号密码用于登录 Flux Music Web。首次安装可设置管理员账号和至少 8 位密码；已有安装账号或密码留空表示保持不变，当前账号可在 Web「系统设置」查看。"},
+      {"type":"text","field":"wizard_admin_username","label":"管理员账号（留空不修改）","initValue":""},
+      {"type":"password","field":"wizard_admin_password","label":"管理员密码（至少 8 位，留空不修改）","initValue":""},
+      {"type":"tips","helpText":"配置文件路径支持相对路径（相对应用配置目录）或绝对路径；音乐库路径支持 shares/...、home/... 或绝对路径。默认值通常无需修改。"}
+    ]
+  }
+]

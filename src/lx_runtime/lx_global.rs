@@ -258,37 +258,61 @@ pub const LX_PRELUDE: &str = r#"
 
   globalThis.Buffer = LxBuffer;
 
-  // LX scripts commonly use browser/Node globals while initializing. QuickJS
-  // has no host event loop here, so timers are scheduled as microtasks; this
-  // preserves async ordering without blocking the sandbox thread.
+  // QuickJS has no host event loop, but LX scripts rely on setTimeout for
+  // HTTP racing and retry delays. Keep a real timer queue; the Rust side
+  // drains due timers while waiting for the script promise to settle.
   var timerSeq = 0;
-  function scheduleTimer(handler, args) {
+  var timers = {};
+  function scheduleTimer(handler, delay, args) {
     if (typeof handler !== 'function') return 0;
     var id = ++timerSeq;
-    Promise.resolve().then(function () {
+    var wait = Number(delay);
+    if (!isFinite(wait) || wait < 0) wait = 0;
+    timers[id] = {
+      due: Date.now() + wait,
+      handler: handler,
+      args: args || []
+    };
+    return id;
+  }
+  globalThis.setTimeout = function (handler, delay) {
+    return scheduleTimer(handler, delay, Array.prototype.slice.call(arguments, 2));
+  };
+  globalThis.clearTimeout = function (id) {
+    delete timers[id];
+  };
+  // Intervals are used by a few scripts for polling. Running one tick per
+  // due time is enough for request/response flows; the sandbox deadline stops
+  // scripts that keep polling forever.
+  globalThis.setInterval = globalThis.setTimeout;
+  globalThis.clearInterval = globalThis.clearTimeout;
+  globalThis.__lx_run_timers = function () {
+    var now = Date.now();
+    var ids = Object.keys(timers);
+    var ran = 0;
+    for (var i = 0; i < ids.length; i++) {
+      var id = ids[i];
+      var timer = timers[id];
+      if (!timer || timer.due > now) continue;
+      delete timers[id];
+      ran++;
       try {
-        handler.apply(null, args);
+        timer.handler.apply(null, timer.args);
       } catch (error) {
         try { globalThis.console.error(error); } catch (ignored) {}
       }
-    });
-    return id;
-  }
-  globalThis.setTimeout = function (handler) {
-    return scheduleTimer(handler, Array.prototype.slice.call(arguments, 2));
+    }
+    return ran;
   };
-  globalThis.clearTimeout = function () {};
-  // Intervals are used by a few scripts for polling. Running one tick is
-  // enough for request/response flows and avoids an endless microtask loop.
-  globalThis.setInterval = globalThis.setTimeout;
-  globalThis.clearInterval = function () {};
   globalThis.queueMicrotask = function (handler) {
     Promise.resolve().then(function () {
       try { handler(); } catch (error) { try { globalThis.console.error(error); } catch (ignored) {} }
     });
   };
-  globalThis.requestAnimationFrame = globalThis.setTimeout;
-  globalThis.cancelAnimationFrame = function () {};
+  globalThis.requestAnimationFrame = function (handler) {
+    return scheduleTimer(handler, 16, []);
+  };
+  globalThis.cancelAnimationFrame = globalThis.clearTimeout;
 
   var noop = function () {};
   globalThis.console = {
@@ -344,6 +368,22 @@ pub const LX_PRELUDE: &str = r#"
   globalThis.__lx_json = function (value) {
     try { return JSON.stringify(value); }
     catch (error) { return JSON.stringify({ __lx_error: String(error) }); }
+  };
+
+  globalThis.__lx_error_text = function (value) {
+    try {
+      if (value instanceof Error) {
+        var name = value.name || 'Error';
+        var message = value.message || '';
+        return message ? name + ': ' + message : name;
+      }
+      if (typeof value === 'string') return value;
+      var text = JSON.stringify(value);
+      if (text && text !== '{}' && text !== 'null') return text;
+      return String(value);
+    } catch (error) {
+      return String(value);
+    }
   };
 })();
 "#;

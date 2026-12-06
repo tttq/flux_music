@@ -48,7 +48,14 @@ struct HttpOptions {
 
 impl LxHttpClient {
     pub fn new(config: &NetworkConfig) -> Result<Self> {
-        let timeout = Duration::from_secs(config.request_timeout.max(1));
+        Self::with_default_timeout(config, Duration::from_secs(config.request_timeout.max(1)))
+    }
+
+    /// Builds a client whose default timeout is shorter than the JavaScript
+    /// runtime deadline. This leaves the runtime enough time to surface the
+    /// HTTP error instead of reporting the generic "inited not sent" timeout.
+    pub fn with_default_timeout(config: &NetworkConfig, timeout: Duration) -> Result<Self> {
+        let timeout = timeout.max(Duration::from_secs(1));
         let mut builder = Client::builder()
             .timeout(timeout)
             .connect_timeout(Duration::from_secs(10))
@@ -224,6 +231,11 @@ impl std::fmt::Debug for HttpBridge {
 
 impl HttpBridge {
     pub fn new(config: &NetworkConfig) -> Result<Self> {
+        let timeout = Duration::from_secs(config.request_timeout.max(1));
+        Self::with_timeout(config, timeout)
+    }
+
+    pub fn with_timeout(config: &NetworkConfig, timeout: Duration) -> Result<Self> {
         let config = config.clone();
         let (tx, rx) = std::sync::mpsc::channel::<(String, std::sync::mpsc::Sender<String>)>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<std::result::Result<(), String>>();
@@ -232,7 +244,7 @@ impl HttpBridge {
             .spawn(move || {
                 // The blocking client owns a Tokio runtime; it must be built and
                 // dropped on this dedicated thread, never inside async code.
-                let client = match LxHttpClient::new(&config) {
+                let client = match LxHttpClient::with_default_timeout(&config, timeout) {
                     Ok(client) => {
                         let _ = ready_tx.send(Ok(()));
                         client

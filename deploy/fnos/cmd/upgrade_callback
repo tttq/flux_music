@@ -1,0 +1,37 @@
+#!/bin/bash
+# Preserve config/data; refresh executable bits and carry an existing
+# configuration across the upgrade so users are not asked to configure twice.
+set -u
+
+APP_ROOT="$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)"
+APP_HOME="${TRIM_APPDEST:-${APP_ROOT}/target}"
+PKG_VAR="${TRIM_PKGVAR:-${APP_ROOT}/var}"
+PKG_ETC="${TRIM_PKGETC:-${APP_ROOT}/etc}"
+PKG_HOME="${TRIM_PKGHOME:-${APP_ROOT}/home}"
+APP_USER="${TRIM_RUN_USERNAME:-${TRIM_USERNAME:-flux-music}}"
+APP_GROUP="${TRIM_GROUPNAME:-${APP_USER}}"
+
+# shellcheck source=config_lib.sh
+. "$(dirname "$0")/config_lib.sh"
+
+chmod +x "${APP_HOME}/flux_music" 2>/dev/null || true
+chmod +x "$(dirname "$0")"/* 2>/dev/null || true
+
+CONFIG_PATH="$(cat "${PKG_VAR}/config_path" 2>/dev/null || true)"
+[ -n "${CONFIG_PATH}" ] || CONFIG_PATH="${PKG_ETC}/config.toml"
+
+MUSIC_PATH="$(cat "${PKG_VAR}/music_path" 2>/dev/null || true)"
+if [ -z "${MUSIC_PATH}" ]; then
+    MUSIC_PATH="$(config_value "${CONFIG_PATH}" download_root)"
+fi
+
+# Existing installs already had a working library. Carry it forward; a fresh
+# install does not run this callback, so it still has to configure the path.
+if [ -n "${MUSIC_PATH}" ]; then
+    write_state "config_path" "${CONFIG_PATH}"
+    write_state "music_path" "${MUSIC_PATH}"
+fi
+
+rewrite_wizard_defaults "${APP_ROOT}/wizard/config" "${CONFIG_PATH}" "${MUSIC_PATH:-$(resolve_music_path "")}"
+
+exit 0

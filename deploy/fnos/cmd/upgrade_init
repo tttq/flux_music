@@ -1,0 +1,6 @@
+#!/bin/bash
+# Stop the service before the package manager replaces files.
+set -u
+APP_ROOT="$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)"
+"${APP_ROOT}/cmd/main" stop >/dev/null 2>&1 || true
+exit 0

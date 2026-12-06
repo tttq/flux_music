@@ -815,7 +815,7 @@ dependencies = [
 
 [[package]]
 name = "flux-music"
-version = "1.0.14"
+version = "1.0.17"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -832,6 +832,7 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
+ "libc",
  "lofty",
  "md-5",
  "mime_guess",

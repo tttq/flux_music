@@ -1,0 +1,7 @@
+#!/bin/bash
+# Stop before uninstalling. User data under var/ and the shared music library
+# are intentionally preserved by fnOS and by this package.
+set -u
+APP_ROOT="$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)"
+"${APP_ROOT}/cmd/main" stop >/dev/null 2>&1 || true
+exit 0

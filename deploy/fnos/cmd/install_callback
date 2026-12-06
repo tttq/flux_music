@@ -1,0 +1,32 @@
+#!/bin/bash
+# The app directory is unpacked by the package manager; make sure the native
+# binary and lifecycle scripts survived archive extraction with exec bits.
+#
+# No music_path state is written here on purpose. A fresh install must stay
+# stopped until the user confirms the music library on the "应用设置" page.
+set -u
+
+APP_ROOT="$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)"
+APP_HOME="${TRIM_APPDEST:-${APP_ROOT}/target}"
+PKG_VAR="${TRIM_PKGVAR:-${APP_ROOT}/var}"
+PKG_ETC="${TRIM_PKGETC:-${APP_ROOT}/etc}"
+PKG_HOME="${TRIM_PKGHOME:-${APP_ROOT}/home}"
+APP_USER="${TRIM_RUN_USERNAME:-${TRIM_USERNAME:-flux-music}}"
+APP_GROUP="${TRIM_GROUPNAME:-${APP_USER}}"
+
+# shellcheck source=config_lib.sh
+. "$(dirname "$0")/config_lib.sh"
+
+chmod +x "${APP_HOME}/flux_music" 2>/dev/null || true
+chmod +x "$(dirname "$0")"/* 2>/dev/null || true
+
+# Show the real paths on the first settings page when the package directory is
+# writable. If not, wizard/config keeps its portable relative defaults.
+CONFIG_PATH="${PKG_ETC}/config.toml"
+MUSIC_PATH="$(resolve_music_path "shares/flux-music")"
+if [ -e "${MUSIC_PATH}" ]; then
+    MUSIC_PATH="$(readlink -f "${MUSIC_PATH}" 2>/dev/null || printf '%s' "${MUSIC_PATH}")"
+fi
+rewrite_wizard_defaults "${APP_ROOT}/wizard/config" "${CONFIG_PATH}" "${MUSIC_PATH}"
+
+exit 0

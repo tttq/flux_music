@@ -142,6 +142,30 @@ pub fn flash(message: Option<&str>, error: Option<&str>) -> String {
     html
 }
 
+/// A fixed notification on the right side of the viewport.  Long-running
+/// integrations use this instead of a page-top alert so the message stays
+/// next to the action that produced it.
+pub fn side_notice(success: Option<&str>, error: Option<&str>) -> String {
+    let (kind, dot, title, body) =
+        if let Some(error) = error.filter(|value| !value.trim().is_empty()) {
+            ("error", "bad", "飞牛音乐操作失败", error)
+        } else if let Some(message) = success.filter(|value| !value.trim().is_empty()) {
+            ("success", "ok", "飞牛音乐", message)
+        } else {
+            return String::new();
+        };
+    format!(
+        r#"<div class="side-notice {kind}" role="alert" aria-live="assertive">
+  <div class="side-notice-head"><span class="dot {dot}"></span><strong>{title}</strong><button type="button" class="side-notice-close" aria-label="关闭提示" onclick="this.closest('.side-notice').remove()">×</button></div>
+  <p>{body}</p>
+</div>"#,
+        kind = kind,
+        dot = dot,
+        title = esc(title),
+        body = esc(body)
+    )
+}
+
 pub fn empty_state(title: &str, hint: &str) -> String {
     format!(
         r#"<div class="empty"><div class="empty-icon">♪</div><p class="empty-title">{}</p><p class="empty-hint">{}</p></div>"#,
@@ -1749,6 +1773,39 @@ body.player-open .content { padding-bottom:132px; }
 .sync-fill { height:100%; border-radius:inherit; background:var(--brand); transition:width 300ms ease; }
 .sync-job.failed .sync-fill { background:var(--bad); }
 .sync-detail { overflow:hidden; color:var(--muted); font-size:10.5px; text-overflow:ellipsis; white-space:nowrap; }
+
+.side-notice {
+  position:fixed;
+  z-index:96;
+  right:22px;
+  bottom:96px;
+  width:min(380px, calc(100vw - 32px));
+  padding:14px 16px;
+  border:1px solid color-mix(in oklab, var(--line) 72%, transparent);
+  border-radius:16px;
+  background:color-mix(in oklab, var(--surface-strong) 96%, transparent);
+  box-shadow:var(--shadow-soft);
+  backdrop-filter:blur(16px);
+}
+.side-notice.success { border-color:color-mix(in oklab, var(--ok) 45%, var(--line)); }
+.side-notice.error { border-color:color-mix(in oklab, var(--bad) 48%, var(--line)); }
+.side-notice-head { display:flex; align-items:center; gap:8px; }
+.side-notice-head strong { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12.5px; }
+.side-notice-close {
+  margin-left:auto;
+  width:22px;
+  height:22px;
+  padding:0;
+  border:0;
+  border-radius:999px;
+  background:transparent;
+  color:var(--muted);
+  font-size:16px;
+  line-height:1;
+  cursor:pointer;
+}
+.side-notice-close:hover { background:var(--field); color:var(--text); }
+.side-notice p { margin:8px 0 0; max-height:190px; overflow:auto; color:var(--muted); font-size:12px; line-height:1.65; white-space:pre-wrap; word-break:break-word; }
 
 body.onboarding-open { overflow:hidden; }
 

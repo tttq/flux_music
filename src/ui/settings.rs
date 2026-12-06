@@ -28,6 +28,8 @@ fn app(cx: &Cx) -> AppState {
 pub struct SettingsQuery {
     pub msg: Option<String>,
     pub err: Option<String>,
+    pub fn_msg: Option<String>,
+    pub fn_err: Option<String>,
 }
 
 fn yes_no(name: &str, value: bool) -> String {
@@ -48,12 +50,28 @@ pub async fn page(cx: &Cx) -> Result<Html<String>> {
     let cfg = state.config.snapshot();
     let config_path = state.config.config_path().display().to_string();
     let resolved = state.config.resolved_paths().ok();
+    let fn_detected_url = crate::config::fnos::default_music_url();
+    let fn_host_value = if cfg.fn_music.host_url.trim().is_empty() {
+        fn_detected_url.unwrap_or("").to_string()
+    } else {
+        cfg.fn_music.host_url.clone()
+    };
+    let fn_host_hint = if fn_detected_url.is_some() {
+        if cfg.fn_music.host_url.trim().is_empty() {
+            "已检测到飞牛系统：留空将自动使用本机地址 http://127.0.0.1:5666。"
+        } else {
+            "当前运行在飞牛系统；清空此栏后会自动使用本机地址 http://127.0.0.1:5666。"
+        }
+    } else {
+        "当前不是飞牛系统，请手动填写飞牛音乐地址。"
+    };
 
     let body = format!(
         r#"<div class="page-head">
   <div><span class="eyebrow"><span class="eyebrow-dot"></span>实例配置</span><h1>系统设置</h1><p>配置文件：<span class="mono">{config_path}</span>。保存后立即写入 TOML 并热加载可热更的配置。</p></div>
 </div>
 {flash}
+{fn_notice}
 <form method="post" action="/settings">
 <div class="grid cols-2">
   <div class="card">
@@ -68,7 +86,7 @@ pub async fn page(cx: &Cx) -> Result<Html<String>> {
   <div class="card">
     <h2>下载与命名</h2><p class="sub">并发、分片、限速与目录模板。</p>
     <div class="form-grid">
-      <div><label class="field">并发任务数</label><input type="number" name="max_concurrent" min="1" max="32" value="{max_concurrent}"></div>
+      <div><label class="field">并发任务数</label><input type="number" name="max_concurrent" min="1" max="32" value="{max_concurrent}"><div class="muted small" style="margin-top:4px">1-32；修改后新任务立即生效，单曲会并行探测多个音源</div></div>
       <div><label class="field">默认音质</label><select name="default_quality">{quality_options}</select></div>
       <div><label class="field">单任务限速 KB/s（0 不限）</label><input type="number" name="max_speed_per_task" min="0" value="{max_speed_per_task}"></div>
       <div><label class="field">全局限速 KB/s（0 不限）</label><input type="number" name="global_speed_limit" min="0" value="{global_speed_limit}"></div>
@@ -146,6 +164,28 @@ pub async fn page(cx: &Cx) -> Result<Html<String>> {
   <p class="muted small" style="margin:10px 0 0">重构只读取音频元数据；可识别 FLAC、MP3、M4A、AAC、OGG、OPUS、WAV、APE 等格式，并跳过 <span class="mono">Playlists</span>、隐藏目录和 <span class="mono">.part</span> 临时文件。</p>
 </div>
 
+<div class="card section" id="fn-music" style="margin-top:20px">
+  <h2>飞牛音乐歌单同步</h2>
+  <p class="sub">飞牛音乐不会自动扫描音乐库里的 <span class="mono">.m3u</span> 文件。启用后 Flux Music 会通过飞牛音乐自己的 API 创建并更新歌单，下载完成后的本地歌单可自动出现在飞牛音乐中。</p>
+  <form method="post" action="/settings/fn-music">
+    <div class="form-grid">
+      <div><label class="field">启用同步</label>{fn_enabled_select}</div>
+      <div><label class="field">自动同步</label>{fn_auto_sync_select}</div>
+      <div class="full"><label class="field">飞牛音乐地址</label><input type="text" name="fn_music_host_url" value="{fn_host_url}" placeholder="http://NAS:5666"><div class="muted small" style="margin-top:4px">{fn_host_hint}</div></div>
+      <div><label class="field">飞牛账号</label><input type="text" name="fn_music_username" value="{fn_username}" autocomplete="username"></div>
+      <div><label class="field">飞牛密码（留空不修改）</label><input type="password" name="fn_music_password" autocomplete="current-password" placeholder="已保存则留空"></div>
+      <div><label class="field">自动同步间隔（分钟）</label><input type="number" name="fn_music_interval" min="1" max="1440" value="{fn_interval}"></div>
+      <div><label class="field">忽略 HTTPS 证书错误</label>{fn_invalid_certs_select}</div>
+    </div>
+    <div class="actions" style="margin-top:14px">
+      <button class="btn primary" type="submit">保存飞牛设置</button>
+      <button class="btn" type="submit" formaction="/settings/fn-music/test" formmethod="post">测试连接</button>
+      <button class="btn" type="submit" formaction="/settings/fn-music/sync" formmethod="post" onclick="return confirm('立即把本地歌单同步到飞牛音乐？')">立即同步歌单</button>
+    </div>
+    <p class="muted small" style="margin:10px 0 0">地址可填 <span class="mono">http://NAS:5666</span>、<span class="mono">http://NAS:5666/music</span> 或完整 API 地址。首次同步会新建歌单；同名歌单已存在时使用“歌单名 · Flux Music”，不会覆盖你手动创建的歌单。</p>
+  </form>
+</div>
+
 <div class="card section" style="margin-top:20px">
   <h2>登录账号</h2>
   <p class="sub">当前账号：<span class="mono">{auth_username}</span>。修改后所有已登录设备都需要重新登录。</p>
@@ -182,6 +222,7 @@ function fillSettingsPassword() {{
         config_path = render::esc(&config_path),
         auth_username = render::attr(&cfg.auth.username),
         flash = render::flash(query.msg.as_deref(), query.err.as_deref()),
+        fn_notice = render::side_notice(query.fn_msg.as_deref(), query.fn_err.as_deref()),
         bind = render::attr(&cfg.basic.bind_address),
         timezone = render::attr(&cfg.basic.timezone),
         log_level = render::attr(&cfg.basic.log_level),
@@ -237,6 +278,16 @@ function fillSettingsPassword() {{
                 .map(|paths| paths.download_cache_dir.to_string_lossy().to_string())
                 .unwrap_or_else(|| "—".to_string())
         ),
+        fn_enabled_select = yes_no("fn_music_enabled", cfg.fn_music.enabled),
+        fn_auto_sync_select = yes_no("fn_music_auto_sync", cfg.fn_music.auto_sync),
+        fn_invalid_certs_select = yes_no(
+            "fn_music_accept_invalid_certs",
+            cfg.fn_music.accept_invalid_certs
+        ),
+        fn_host_url = render::attr(&fn_host_value),
+        fn_host_hint = render::esc(fn_host_hint),
+        fn_username = render::attr(&cfg.fn_music.username),
+        fn_interval = cfg.fn_music.sync_interval_minutes,
     );
 
     Ok(Html(render::shell(
@@ -536,6 +587,114 @@ pub async fn sync_playlists(cx: &Cx) -> Result<SeeOther> {
         }
         Err(error) => Ok(see_other(format!(
             "/settings?err={}",
+            crate::providers::encode_query(&error.user_message())
+        ))),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct FnMusicForm {
+    pub fn_music_enabled: Option<String>,
+    pub fn_music_auto_sync: Option<String>,
+    pub fn_music_accept_invalid_certs: Option<String>,
+    pub fn_music_host_url: Option<String>,
+    pub fn_music_username: Option<String>,
+    pub fn_music_password: Option<String>,
+    pub fn_music_interval: Option<u64>,
+}
+
+async fn save_fn_music_form(
+    state: &AppState,
+    form: FnMusicForm,
+) -> std::result::Result<(), String> {
+    let mut cfg = state.config.snapshot();
+    if let Some(value) = flag(&form.fn_music_enabled) {
+        cfg.fn_music.enabled = value;
+    }
+    if let Some(value) = flag(&form.fn_music_auto_sync) {
+        cfg.fn_music.auto_sync = value;
+    }
+    if let Some(value) = flag(&form.fn_music_accept_invalid_certs) {
+        cfg.fn_music.accept_invalid_certs = value;
+    }
+    if let Some(value) = form.fn_music_host_url {
+        cfg.fn_music.host_url = value.trim().to_string();
+    }
+    if let Some(value) = form.fn_music_username {
+        cfg.fn_music.username = value.trim().to_string();
+    }
+    if let Some(value) = form.fn_music_password.filter(|value| !value.is_empty()) {
+        cfg.fn_music.password = value;
+    }
+    if let Some(value) = form.fn_music_interval {
+        cfg.fn_music.sync_interval_minutes = value.clamp(1, 1440);
+    }
+    state
+        .config
+        .replace(cfg)
+        .map(|_| ())
+        .map_err(|error| error.user_message())
+}
+
+#[route(POST "/settings/fn-music")]
+pub async fn save_fn_music(cx: &Cx, Form(form): Form<FnMusicForm>) -> Result<SeeOther> {
+    let state = app(cx);
+    match save_fn_music_form(&state, form).await {
+        Ok(()) => Ok(see_other("/settings?fn_msg=飞牛音乐设置已保存")),
+        Err(error) => Ok(see_other(format!(
+            "/settings?fn_err={}",
+            crate::providers::encode_query(&error)
+        ))),
+    }
+}
+
+#[route(POST "/settings/fn-music/test")]
+pub async fn test_fn_music(cx: &Cx, Form(form): Form<FnMusicForm>) -> Result<SeeOther> {
+    let state = app(cx);
+    if let Err(error) = save_fn_music_form(&state, form).await {
+        return Ok(see_other(format!(
+            "/settings?fn_err={}",
+            crate::providers::encode_query(&error)
+        )));
+    }
+    match crate::library::FnMusicService::test_settings(&state.config.snapshot().fn_music).await {
+        Ok(report) => Ok(see_other(format!(
+            "/settings?fn_msg={}",
+            crate::providers::encode_query(&format!(
+                "飞牛音乐连接成功：可见 {} 个歌单、{} 首曲目",
+                report.playlists, report.tracks
+            ))
+        ))),
+        Err(error) => Ok(see_other(format!(
+            "/settings?fn_err={}",
+            crate::providers::encode_query(&error.user_message())
+        ))),
+    }
+}
+
+#[route(POST "/settings/fn-music/sync")]
+pub async fn sync_fn_music(cx: &Cx, Form(form): Form<FnMusicForm>) -> Result<SeeOther> {
+    let state = app(cx);
+    if let Err(error) = save_fn_music_form(&state, form).await {
+        return Ok(see_other(format!(
+            "/settings?fn_err={}",
+            crate::providers::encode_query(&error)
+        )));
+    }
+    match state.fn_music.sync_all().await {
+        Ok(report) => {
+            let mut message = report.summary();
+            if !report.errors.is_empty() {
+                message.push('；');
+                message.push_str(&report.errors.join("；"));
+            }
+            Ok(see_other(format!(
+                "/settings?fn_msg={}",
+                crate::providers::encode_query(&message)
+            )))
+        }
+        Err(error) => Ok(see_other(format!(
+            "/settings?fn_err={}",
             crate::providers::encode_query(&error.user_message())
         ))),
     }

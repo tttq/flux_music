@@ -39,6 +39,15 @@ pub enum AppError {
     #[error("音源不可用：{0}")]
     Provider(String),
 
+    #[error("下载超时：{0}")]
+    Timeout(String),
+
+    /// A failure reported by an external service (for example fnOS Music).
+    /// Its message is already user-facing and should not be prefixed with
+    /// "音源不可用".
+    #[error("{0}")]
+    Integration(String),
+
     #[error("资源不存在：{0}")]
     NotFound(String),
 
@@ -74,6 +83,14 @@ impl AppError {
 
     pub fn provider(message: impl Into<String>) -> Self {
         Self::Provider(message.into())
+    }
+
+    pub fn download_timeout(message: impl Into<String>) -> Self {
+        Self::Timeout(message.into())
+    }
+
+    pub fn integration(message: impl Into<String>) -> Self {
+        Self::Integration(message.into())
     }
 
     /// A short, user friendly description that is safe to show in the UI.

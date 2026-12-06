@@ -1,0 +1,160 @@
+#!/bin/bash
+# Flux Music fnOS lifecycle: start / stop / status / restart
+set -u
+
+APP_ROOT="$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)"
+APP_HOME="${TRIM_APPDEST:-${APP_ROOT}/target}"
+PKG_VAR="${TRIM_PKGVAR:-${APP_ROOT}/var}"
+PKG_ETC="${TRIM_PKGETC:-${APP_ROOT}/etc}"
+PKG_HOME="${TRIM_PKGHOME:-${APP_ROOT}/home}"
+BIN="${APP_HOME}/flux_music"
+PID_FILE="${PKG_VAR}/flux-music.pid"
+LOG_FILE="${PKG_VAR}/flux-music.log"
+PORT="${TRIM_SERVICE_PORT:-3080}"
+APP_NAME="flux-music"
+
+# The settings page may have moved config.toml. Fall back to the install-time
+# location for older packages that predate the config-path state file.
+CONFIG="${PKG_ETC}/config.toml"
+if [ -f "${PKG_VAR}/config_path" ]; then
+    saved_config="$(cat "${PKG_VAR}/config_path" 2>/dev/null || true)"
+    [ -n "${saved_config}" ] && CONFIG="${saved_config}"
+fi
+
+warn() {
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+        printf '%s\n' "$1" > "${TRIM_TEMP_LOGFILE}" 2>/dev/null || true
+    fi
+    printf '%s\n' "$1" >&2
+}
+
+resolve_library() {
+    # Only the path saved through fnOS's settings page counts. In particular,
+    # do not fall back to shares/flux-music here: the whole point is that the
+    # service must not start before the user has confirmed the music path.
+    local state="${PKG_VAR}/music_path"
+    [ -f "${state}" ] || return 1
+    local library
+    library="$(cat "${state}" 2>/dev/null || true)"
+    [ -n "${library}" ] || return 1
+    [ -d "${library}" ] || return 1
+    readlink -f "${library}" 2>/dev/null || printf '%s\n' "${library}"
+}
+
+read_pid() {
+    if [ -f "${PID_FILE}" ]; then
+        tr -d '[:space:]' < "${PID_FILE}" 2>/dev/null || true
+    fi
+}
+
+is_running() {
+    local pid
+    pid="$(read_pid)"
+    [ -n "${pid}" ] || return 1
+    kill -0 "${pid}" 2>/dev/null
+}
+
+port_ready() {
+    (exec 3<>"/dev/tcp/127.0.0.1/${PORT}") >/dev/null 2>&1 || return 1
+    exec 3<&- 3>&- 2>/dev/null || true
+    return 0
+}
+
+rotate_log() {
+    if [ -f "${LOG_FILE}" ]; then
+        local size
+        size="$(wc -c < "${LOG_FILE}" 2>/dev/null || echo 0)"
+        if [ "${size}" -gt 5242880 ]; then
+            mv -f "${LOG_FILE}" "${LOG_FILE}.1" 2>/dev/null || true
+        fi
+    fi
+}
+
+start() {
+    if is_running; then
+        return 0
+    fi
+    if [ ! -x "${BIN}" ]; then
+        warn "找不到可执行文件：${BIN}"
+        return 1
+    fi
+    if ! resolve_library >/dev/null 2>&1; then
+        warn "请先在飞牛“应用设置”中配置音乐库路径并保存，保存后应用会自动启动。"
+        return 1
+    fi
+    if [ ! -f "${CONFIG}" ]; then
+        warn "找不到配置文件：${CONFIG}，请先在“应用设置”中保存配置。"
+        return 1
+    fi
+    # config.toml is the source of truth for download_root so edits made in the
+    # Web settings page (or directly in the file) take effect after restart.
+    # The saved music_path state above is only the install-time startup gate.
+    mkdir -p "${PKG_VAR}" "${PKG_ETC}" 2>/dev/null || true
+    rotate_log
+    cd "${APP_HOME}" || return 1
+    if command -v setsid >/dev/null 2>&1; then
+        setsid "${BIN}" \
+            --config "${CONFIG}" \
+            --data-dir "${PKG_VAR}" \
+            --bind-address "0.0.0.0:${PORT}" \
+            >> "${LOG_FILE}" 2>&1 < /dev/null &
+    else
+        nohup "${BIN}" \
+            --config "${CONFIG}" \
+            --data-dir "${PKG_VAR}" \
+            --bind-address "0.0.0.0:${PORT}" \
+            >> "${LOG_FILE}" 2>&1 < /dev/null &
+    fi
+    echo $! > "${PID_FILE}"
+    local i=0
+    while [ "${i}" -lt 60 ]; do
+        if ! is_running; then
+            warn "Flux Music 启动后立即退出，请查看 ${LOG_FILE}"
+            rm -f "${PID_FILE}"
+            return 1
+        fi
+        if port_ready; then
+            return 0
+        fi
+        sleep 0.5
+        i=$((i + 1))
+    done
+    warn "Flux Music 在 30 秒内未监听端口 ${PORT}，请查看 ${LOG_FILE}"
+    return 1
+}
+
+stop() {
+    local pid
+    pid="$(read_pid)"
+    if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
+        kill -TERM "${pid}" 2>/dev/null || true
+        local i=0
+        while [ "${i}" -lt 40 ] && kill -0 "${pid}" 2>/dev/null; do
+            sleep 0.5
+            i=$((i + 1))
+        done
+        if kill -0 "${pid}" 2>/dev/null; then
+            kill -KILL "${pid}" 2>/dev/null || true
+        fi
+    fi
+    rm -f "${PID_FILE}" 2>/dev/null || true
+    return 0
+}
+
+status() {
+    if is_running; then
+        return 0
+    fi
+    return 3
+}
+
+case "${1:-}" in
+    start)   start || exit $? ;;
+    stop)    stop || exit $? ;;
+    status)  status || exit $? ;;
+    restart) stop || true; sleep 1; start || exit $? ;;
+    *)
+        echo "usage: $0 {start|stop|status|restart}" >&2
+        exit 1
+        ;;
+esac

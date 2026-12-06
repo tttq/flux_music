@@ -74,13 +74,19 @@ fn playlist_card(playlist: &SavedPlaylist, actions: &str) -> String {
     } else {
         r#"<span class="badge ok">本地</span>"#
     };
+    let count = playlist.track_count.max(playlist.tracks.len() as u32);
+    let count_label = if count == 0 {
+        "待同步".to_string()
+    } else {
+        format!("{count} 首")
+    };
     format!(
         r#"<div class="playlist-card-wrap"><a class="playlist-card" href="/playlists/{id}">
   <div class="playlist-cover-wrap">{cover}</div>
   <div class="playlist-card-body">
     <div class="playlist-card-top"><span class="badge">{platform}</span>{origin}</div>
     <h3>{name}</h3>
-    <p>{creator} · {count} 首</p>
+    <p>{creator} · {count_label}</p>
     {synced}
   </div>
 </a>{actions}</div>"#,
@@ -89,7 +95,7 @@ fn playlist_card(playlist: &SavedPlaylist, actions: &str) -> String {
         platform = playlist.platform.label(),
         name = render::esc(&playlist.name),
         creator = creator,
-        count = playlist.track_count,
+        count_label = count_label,
         origin = origin,
         synced = playlist
             .last_synced_at
@@ -530,6 +536,8 @@ pub async fn import_csv(cx: &Cx, Form(form): Form<CsvImportForm>) -> Result<SeeO
 pub struct DetailQuery {
     pub msg: Option<String>,
     pub err: Option<String>,
+    pub fn_msg: Option<String>,
+    pub fn_err: Option<String>,
 }
 
 #[route(GET "/playlists/{playlist_id}")]
@@ -571,8 +579,9 @@ pub async fn detail(cx: &Cx) -> Result<Html<String>> {
         })
         .collect::<std::collections::HashMap<_, _>>();
     let local_count = local_paths.len();
+    let track_count = playlist.track_count.max(playlist.tracks.len() as u32);
     let tracks = if playlist.tracks.is_empty() {
-        r#"<p class="muted small">该歌单还没有歌曲快照，刷新账号歌单后重试。</p>"#.to_string()
+        r#"<p class="muted small">该歌单还没有歌曲快照。默认榜单会在打开时自动同步；账号歌单请先在歌单管理页刷新账号歌单后重试。</p>"#.to_string()
     } else {
         let default_quality = state.config.snapshot().download.default_quality;
         let mut html = format!(
@@ -663,6 +672,15 @@ pub async fn detail(cx: &Cx) -> Result<Html<String>> {
         .iter()
         .map(|track| track.duration_secs)
         .sum();
+    let fn_music_configured = state.config.snapshot().fn_music.is_configured();
+    let fn_music_button = if fn_music_configured {
+        format!(
+            r#"<form method="post" action="/playlists/{}/sync-fnmusic" class="inline-form" onsubmit="return confirm('把该歌单中已匹配的本地歌曲同步到飞牛音乐？')"><button class="btn">同步到飞牛音乐</button></form>"#,
+            render::attr(&playlist.id)
+        )
+    } else {
+        r#"<a class="btn" href="/settings#fn-music">配置飞牛同步</a>"#.to_string()
+    };
 
     let body = format!(
         r#"<div class="page-head">
@@ -670,12 +688,13 @@ pub async fn detail(cx: &Cx) -> Result<Html<String>> {
   <div class="page-actions"><a class="btn" href="/playlists">← 返回歌单</a></div>
 </div>
 {flash}
+{fn_notice}
 <div class="playlist-hero">
   {cover}
   <div class="playlist-hero-copy">
     <div class="playlist-card-top"><span class="badge">{platform}</span>{origin}{subscribed}</div>
     <h2>{name}</h2>
-    <p class="playlist-hero-meta">{creator} · {count} 首 · {duration} · 本地 {local_count} 首</p>
+    <p class="playlist-hero-meta">{creator} · {count} · {duration} · 本地 {local_count} 首</p>
     <p class="muted small">{description}</p>
     <div class="actions">
       {play_all}
@@ -687,15 +706,17 @@ pub async fn detail(cx: &Cx) -> Result<Html<String>> {
         <button class="btn">下载全部到缓存</button>
       </form>
       <a class="btn" href="/playlists/{id}/export-m3u8" title="立即刷新本地已有歌曲的歌单文件，供飞牛音乐/Navidrome/Jellyfin 读取">刷新歌单文件</a>
+      {fn_music_button}
       {delete_html}
     </div>
   </div>
 </div>
 <div class="card section">
-  <div class="section-title"><h2>歌曲列表</h2><span class="muted small">共 {count} 首</span></div>
+  <div class="section-title"><h2>歌曲列表</h2><span class="muted small">共 {count}</span></div>
   {tracks}
 </div>"#,
         flash = render::flash(query.msg.as_deref(), query.err.as_deref()),
+        fn_notice = render::side_notice(query.fn_msg.as_deref(), query.fn_err.as_deref()),
         cover = cover(&playlist, "playlist-hero-cover"),
         platform = playlist.platform.label(),
         origin = origin_badge,
@@ -710,7 +731,11 @@ pub async fn detail(cx: &Cx) -> Result<Html<String>> {
         } else {
             render::esc(&playlist.creator)
         },
-        count = playlist.track_count,
+        count = if track_count == 0 {
+            "待同步".to_string()
+        } else {
+            format!("{track_count} 首")
+        },
         local_count = local_count,
         duration = if total_seconds == 0 {
             "时长未知".to_string()
@@ -730,6 +755,7 @@ pub async fn detail(cx: &Cx) -> Result<Html<String>> {
         play_all = play_all,
         id = playlist.id,
         delete_html = delete_html,
+        fn_music_button = fn_music_button,
         tracks = tracks,
     );
 
@@ -769,6 +795,33 @@ pub async fn export_m3u8(cx: &Cx) -> Result<SeeOther> {
         ))),
         Err(error) => Ok(see_other(format!(
             "/playlists/{}?err={}",
+            playlist.id,
+            crate::providers::encode_query(&error.user_message())
+        ))),
+    }
+}
+
+#[route(POST "/playlists/{playlist_id}/sync-fnmusic")]
+pub async fn sync_fnmusic(cx: &Cx) -> Result<SeeOther> {
+    let state = app(cx);
+    let id = playlist_id(cx).to_string();
+    let playlist = match state.playlists.detail(&id).await {
+        Ok(playlist) => playlist,
+        Err(error) => {
+            return Ok(see_other(format!(
+                "/playlists?err={}",
+                crate::providers::encode_query(&error.user_message())
+            )))
+        }
+    };
+    match state.fn_music.sync_playlist(&playlist).await {
+        Ok(report) => Ok(see_other(format!(
+            "/playlists/{}?fn_msg={}",
+            playlist.id,
+            crate::providers::encode_query(&report.summary())
+        ))),
+        Err(error) => Ok(see_other(format!(
+            "/playlists/{}?fn_err={}",
             playlist.id,
             crate::providers::encode_query(&error.user_message())
         ))),

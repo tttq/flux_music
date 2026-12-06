@@ -1,0 +1,17 @@
+appname               = flux-music
+version               = @VERSION@
+display_name          = Flux Music
+desc                  = Flux Music 是运行在飞牛 fnOS 上的原生音乐下载与歌单管理服务。支持多音源搜索、歌单同步、定时任务、{artist}/{album} 规范音乐库、持久化音乐索引与自动歌单同步（M3U / 飞牛音乐 API），安装后从桌面图标即可打开。
+platform              = @PLATFORM@
+source                = thirdparty
+maintainer            = tttq
+distributor           = tttq
+distributor_url       = https://github.com/tttq/flux_music
+ctl_stop              = true
+install_dep_apps      =
+desktop_uidir         = ui
+desktop_applaunchname = flux-music.main
+service_port          = 3080
+checkport             = true
+os_min_version        = 1.2.0
+changelog             = 可执行文件与发布包统一命名为 flux_music；修复飞牛音乐登录失败（错误码 120001）：按飞牛音乐网页端使用 SHA256 计算密码，并给出可读的账号/密码错误提示；飞牛音乐测试、保存与同步结果改为在右侧浮层显示，不再跳到页面顶部。飞牛系统上自动识别本机飞牛音乐地址，地址栏留空即可连接 127.0.0.1:5666；音源列表与一键测试按可用优先、评分从高到低排序；新增飞牛音乐歌单 API 同步；修复歌单卡片与详情页曲目数量展示，并在启动后自动补全默认榜单。

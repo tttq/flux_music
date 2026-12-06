@@ -58,6 +58,11 @@ pub struct LxRuntime {
     config: LxSandboxConfig,
 }
 
+fn http_timeout(runtime_timeout: Duration) -> Duration {
+    let millis = runtime_timeout.as_millis().saturating_sub(2_000).max(1_000);
+    Duration::from_millis(millis as u64)
+}
+
 impl std::fmt::Debug for LxRuntime {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LxRuntime")
@@ -68,18 +73,19 @@ impl std::fmt::Debug for LxRuntime {
 
 impl LxRuntime {
     pub fn new(network: &NetworkConfig, timeout_secs: u64) -> Result<Self> {
-        let http = HttpBridge::new(network)?;
+        let timeout = Duration::from_secs(timeout_secs.max(1));
+        let http = HttpBridge::with_timeout(network, http_timeout(timeout))?;
         Ok(Self {
             http: Arc::new(http),
             config: LxSandboxConfig {
-                timeout: Duration::from_secs(timeout_secs.max(1)),
+                timeout,
                 ..Default::default()
             },
         })
     }
 
     pub fn with_timeout(network: &NetworkConfig, timeout: Duration) -> Result<Self> {
-        let http = HttpBridge::new(network)?;
+        let http = HttpBridge::with_timeout(network, http_timeout(timeout))?;
         Ok(Self {
             http: Arc::new(http),
             config: LxSandboxConfig {
@@ -195,7 +201,12 @@ impl LxRuntime {
                     let promise: Promise = init
                         .call(())
                         .map_err(|error| AppError::script(error.to_string()))?;
-                    promise_to_value(&ctx, promise, "音源初始化超时（未发送 inited 事件）")
+                    promise_to_value(
+                        &ctx,
+                        promise,
+                        deadline,
+                        "音源初始化超时（未发送 inited 事件）",
+                    )
                 }
                 Some(action) => {
                     let payload = serde_json::json!({
@@ -211,7 +222,12 @@ impl LxRuntime {
                     let promise: Promise = call
                         .call((payload_json,))
                         .map_err(|error| AppError::script(error.to_string()))?;
-                    promise_to_value(&ctx, promise, &format!("音源 {} 操作超时", action.label()))
+                    promise_to_value(
+                        &ctx,
+                        promise,
+                        deadline,
+                        &format!("音源 {} 操作超时", action.label()),
+                    )
                 }
             }?;
 
@@ -224,24 +240,51 @@ impl LxRuntime {
 fn promise_to_value<'js>(
     ctx: &Ctx<'js>,
     promise: Promise<'js>,
+    deadline: Instant,
     timeout_message: &str,
 ) -> Result<Value<'js>> {
-    if promise.state() == PromiseState::Pending {
-        if let Err(error) = ctx.drain_jobs() {
-            return Err(AppError::script(format!("音源脚本运行失败：{error:?}")));
+    loop {
+        if Instant::now() >= deadline {
+            return Err(AppError::script(timeout_message.to_string()));
+        }
+        run_due_timers(ctx)?;
+        if promise.state() == PromiseState::Pending {
+            if let Err(error) = ctx.drain_jobs() {
+                return Err(AppError::script(format!("音源脚本运行失败：{error:?}")));
+            }
+        }
+        match promise.result::<Value>() {
+            Some(Ok(value)) => return Ok(value),
+            Some(Err(_)) => {
+                let caught = ctx.catch();
+                let message = error_text(ctx, caught);
+                return Err(AppError::script(format!("音源脚本返回错误：{message}")));
+            }
+            None => std::thread::sleep(Duration::from_millis(2)),
         }
     }
-    match promise.result::<Value>() {
-        Some(Ok(value)) => Ok(value),
-        Some(Err(_)) => {
-            let caught = ctx.catch();
-            let message = value_to_json(ctx, caught)
-                .map(|value| value.to_string())
-                .unwrap_or_else(|_| "未知脚本错误".to_string());
-            Err(AppError::script(format!("音源脚本返回错误：{message}")))
-        }
-        None => Err(AppError::script(timeout_message.to_string())),
-    }
+}
+
+fn run_due_timers<'js>(ctx: &Ctx<'js>) -> Result<()> {
+    let timers: Function = ctx
+        .globals()
+        .get("__lx_run_timers")
+        .map_err(|error| AppError::script(error.to_string()))?;
+    timers
+        .call::<_, ()>(())
+        .map_err(|error| AppError::script(format!("音源定时器执行失败：{error}")))?;
+    Ok(())
+}
+
+/// `JSON.stringify(new Error('boom'))` is `"{}"`, which used to make every
+/// rejected script error look identical. Ask the JS shim for a readable
+/// Error/object/string description instead.
+fn error_text<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> String {
+    let text = ctx
+        .globals()
+        .get::<_, Function>("__lx_error_text")
+        .and_then(|function| function.call((value,)));
+    text.unwrap_or_else(|_| "未知脚本错误".to_string())
 }
 
 fn value_to_json<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<JsonValue> {
@@ -308,6 +351,61 @@ send(EVENT_NAMES.inited, {
             name: "Demo".to_string(),
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn reports_real_script_error_message() {
+        let script = r#"
+const { EVENT_NAMES, on, send } = globalThis.lx;
+send(EVENT_NAMES.inited, { status: true, sources: { test: {} } });
+on(EVENT_NAMES.request, () => {
+  throw new Error('provider rejected the request');
+});
+"#;
+        let runtime = runtime();
+        runtime.init_script(script, &info()).await.unwrap();
+        let error = runtime
+            .request(
+                script,
+                &info(),
+                "test",
+                LxAction::MusicUrl,
+                serde_json::json!({"type": "128k", "musicInfo": {}}),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("provider rejected the request"),
+            "错误信息丢失了脚本原因：{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn timer_wait_does_not_reject_immediately() {
+        let script = r#"
+const { EVENT_NAMES, on, send } = globalThis.lx;
+send(EVENT_NAMES.inited, { status: true, sources: { test: {} } });
+on(EVENT_NAMES.request, () => new Promise((resolve, reject) => {
+  const timer = setTimeout(() => reject(new Error('request timeout')), 300);
+  Promise.resolve().then(() => {
+    clearTimeout(timer);
+    resolve({ url: 'https://example.com/timer.flac', type: 'flac' });
+  });
+}));
+"#;
+        let runtime = runtime();
+        runtime.init_script(script, &info()).await.unwrap();
+        let value = runtime
+            .request(
+                script,
+                &info(),
+                "test",
+                LxAction::MusicUrl,
+                serde_json::json!({"type": "flac", "musicInfo": {}}),
+            )
+            .await
+            .unwrap();
+        assert!(value.get("url").is_some());
     }
 
     #[tokio::test]

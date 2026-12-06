@@ -1381,13 +1381,7 @@ impl SourceService {
             .await;
 
         let mut rows = rows;
-        rows.sort_by(|left, right| {
-            right
-                .best_quality
-                .cmp(&left.best_quality)
-                .then_with(|| right.usable.cmp(&left.usable))
-                .then_with(|| left.source_name.cmp(&right.source_name))
-        });
+        sort_matrix_rows(&mut rows);
         let usable = rows.iter().filter(|row| row.usable).count();
         Ok(SourceTestMatrix {
             targets: targets.iter().map(|target| target.label.clone()).collect(),
@@ -2386,6 +2380,19 @@ enum SyncOutcome {
     Failed(String),
 }
 
+/// Sort the one-click matrix with the same rule shown on the sources page:
+/// usable first, then highest score, then highest declared quality.
+fn sort_matrix_rows(rows: &mut [SourceMatrixRow]) {
+    rows.sort_by(|left, right| {
+        right
+            .usable
+            .cmp(&left.usable)
+            .then_with(|| right.score.total_cmp(&left.score))
+            .then_with(|| right.best_quality.cmp(&left.best_quality))
+            .then_with(|| left.source_name.cmp(&right.source_name))
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2682,5 +2689,36 @@ send(EVENT_NAMES.inited, { status: true, sources: { test: {} }, qualitys });
         assert!(service.sync_note().unwrap().contains("正在后台同步"));
         service.finish_sync(Some("同步完成".to_string()));
         assert_eq!(service.sync_note().as_deref(), Some("同步完成"));
+    }
+
+    #[test]
+    fn matrix_rows_put_usable_and_higher_scores_first() {
+        let row =
+            |name: &str, usable: bool, score: f64, quality: Option<Quality>| SourceMatrixRow {
+                source_id: name.to_string(),
+                source_name: name.to_string(),
+                enabled: true,
+                usable,
+                best_quality: quality,
+                score,
+                elapsed_ms: 1,
+                error: None,
+                cells: Vec::new(),
+            };
+        let mut rows = vec![
+            row("不可用高音质", false, 98.0, Some(Quality::Lossless)),
+            row("可用低分", true, 62.0, Some(Quality::High)),
+            row("可用高分", true, 91.0, Some(Quality::High)),
+            row("不可用低分", false, 10.0, None),
+        ];
+        sort_matrix_rows(&mut rows);
+        let names = rows
+            .iter()
+            .map(|row| row.source_name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            vec!["可用高分", "可用低分", "不可用高音质", "不可用低分"]
+        );
     }
 }

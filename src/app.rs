@@ -16,10 +16,10 @@ use crate::{
     },
     auth::AuthService,
     config::{app_config::NetworkConfig, loader::ConfigManager, paths},
-    core::SourceTestMatrix,
+    core::{MusicPlatform, PlaylistOrigin, SourceTestMatrix},
     download_engine::DownloadEngine,
     error::{AppError, Result},
-    library::{MusicIndex, PlaylistFiles},
+    library::{FnMusicService, MusicIndex, PlaylistFiles},
     playback::{PlaybackCache, PlaybackService},
     playlists::PlaylistService,
     progress::ProgressHub,
@@ -57,6 +57,7 @@ pub struct AppState {
     pub playlists: Arc<PlaylistService>,
     pub music_index: Arc<MusicIndex>,
     pub playlist_files: Arc<PlaylistFiles>,
+    pub fn_music: Arc<crate::library::FnMusicService>,
     pub playback: PlaybackService,
     pub progress: ProgressHub,
     pub engine: Arc<DownloadEngine>,
@@ -182,9 +183,14 @@ impl AppState {
         );
 
         let playlists = Arc::new(PlaylistService::new(
-            playlist_repo,
+            playlist_repo.clone(),
             providers.clone(),
             accounts.clone(),
+        ));
+        let fn_music = Arc::new(FnMusicService::new(
+            config.clone(),
+            playlist_repo,
+            music_index.clone(),
         ));
         match playlists.ensure_default_charts().await {
             Ok(created) if created > 0 => {
@@ -193,6 +199,21 @@ impl AppState {
             Ok(_) => {}
             Err(error) => tracing::warn!(%error, "初始化默认 QQ 音乐榜单失败"),
         }
+        // Fill empty default charts in the background so the playlist grid
+        // shows real track counts instead of zeros on first visit.
+        let warm_playlists = playlists.clone();
+        tokio::spawn(async move {
+            if let Ok(rows) = warm_playlists
+                .list(PlaylistOrigin::Imported, Some(MusicPlatform::QQMusic), 20)
+                .await
+            {
+                for playlist in rows.into_iter().filter(|item| item.tracks.is_empty()) {
+                    if let Err(error) = warm_playlists.detail(&playlist.id).await {
+                        tracing::debug!(%error, playlist = %playlist.name, "预热榜单详情失败");
+                    }
+                }
+            }
+        });
         let playback = PlaybackService::new(&snapshot.network, playback_cache)?;
         let progress = ProgressHub::new();
         let qr = Arc::new(QrLoginManager::new(transport));
@@ -208,6 +229,7 @@ impl AppState {
 
         playlist_files.spawn_worker();
         playlist_files.notify_change();
+        fn_music.spawn_worker();
 
         Ok(Self {
             config,
@@ -221,6 +243,7 @@ impl AppState {
             playlists,
             music_index,
             playlist_files,
+            fn_music,
             playback,
             progress,
             engine,

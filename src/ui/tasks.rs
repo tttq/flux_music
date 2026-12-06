@@ -102,12 +102,13 @@ pub async fn page(cx: &Cx) -> Result<Html<String>> {
 
     let body = format!(
         r#"<div class="page-head">
-  <div><span class="eyebrow"><span class="eyebrow-dot"></span>下载队列</span><h1>下载任务</h1><p>按歌单分组查看进度，支持取消、重试与继续。列表每 4 秒自动刷新，也可以手动刷新。</p></div>
+  <div><span class="eyebrow"><span class="eyebrow-dot"></span>下载队列</span><h1>下载任务</h1><p>按歌单分组查看进度，支持取消、重试、继续与删除记录。已完成记录只清除列表，不删除文件；失败记录会连同失败信息和未完成缓存一起清除。</p></div>
   <div class="actions">
     <a class="btn" href="{refresh_href}" title="立即刷新任务列表和统计">刷新进度</a>
     <form method="post" action="/tasks/retry-failed" class="inline-form" data-task-action><button class="btn">重试失败任务</button></form>
     <form method="post" action="/tasks/resume" class="inline-form"><button class="btn">继续未完成任务</button></form>
-    <form method="post" action="/tasks/clear-finished" class="inline-form" onsubmit="return confirm('确定清除所有已完成/失败/跳过/取消的任务记录？文件不会被删除。')"><button class="btn danger">清除已结束记录</button></form>
+    <form method="post" action="/tasks/delete-completed" class="inline-form" onsubmit="return confirm('删除所有已完成任务记录？只清除列表，不删除已下载的音频文件。')"><button class="btn danger">删除已完成</button></form>
+    <form method="post" action="/tasks/delete-failed" class="inline-form" onsubmit="return confirm('删除所有失败任务记录？失败信息和未完成缓存会一并清除，音频文件不会删除。')"><button class="btn danger">删除失败</button></form>
   </div>
 </div>
 {flash}
@@ -356,11 +357,14 @@ fn task_row(task: &DownloadTask) -> String {
         DownloadStatus::Failed { .. } | DownloadStatus::Cancelled
     ) {
         format!(
-            r#"<form method="post" action="/tasks/{id}/retry" class="inline-form" data-task-action><button class="btn small">重试</button></form>"#,
+            r#"<form method="post" action="/tasks/{id}/retry" class="inline-form" data-task-action><button class="btn small">重试</button></form><form method="post" action="/tasks/{id}/delete" class="inline-form" data-task-action onsubmit="return confirm('删除这条记录？失败信息会一并清除，已下载的音频文件不会删除。')"><button class="btn small danger">删除</button></form>"#,
             id = task.id
         )
     } else if task.status.is_terminal() {
-        r#"<span class="muted small">—</span>"#.to_string()
+        format!(
+            r#"<form method="post" action="/tasks/{id}/delete" class="inline-form" data-task-action onsubmit="return confirm('删除这条记录？只清除列表，不删除已下载的音频文件。')"><button class="btn small danger">删除</button></form>"#,
+            id = task.id
+        )
     } else {
         format!(
             r#"<form method="post" action="/tasks/{id}/pause" class="inline-form" data-task-action><button class="btn small">暂停</button></form><form method="post" action="/tasks/{id}/cancel" class="inline-form" data-task-action><button class="btn small danger">取消</button></form>"#,
@@ -464,7 +468,54 @@ pub async fn delete_selected(cx: &Cx, RawForm(body): RawForm) -> Result<SeeOther
         Ok(0) => Ok(see_other("/tasks?err=选中的任务已不存在")),
         Ok(count) => Ok(see_other(format!(
             "/tasks?msg={}",
-            crate::providers::encode_query(&format!("已删除 {count} 个任务记录，音频文件已保留"))
+            crate::providers::encode_query(&format!(
+                "已删除 {count} 个任务记录，音频文件已保留；失败信息已一并清除"
+            ))
+        ))),
+        Err(error) => Ok(see_other(format!(
+            "/tasks?err={}",
+            crate::providers::encode_query(&error.user_message())
+        ))),
+    }
+}
+
+#[route(POST "/tasks/{task_id}/delete")]
+pub async fn delete_one(cx: &Cx) -> Result<SeeOther> {
+    let state = app(cx);
+    let id = task_id(cx).to_string();
+    match state.engine.delete_tasks(&[id]).await {
+        Ok(0) => Ok(see_other("/tasks?err=任务不存在")),
+        Ok(_) => Ok(see_other(format!(
+            "/tasks?msg={}",
+            crate::providers::encode_query("已删除任务记录，已下载的音频文件已保留")
+        ))),
+        Err(error) => Ok(see_other(format!(
+            "/tasks?err={}",
+            crate::providers::encode_query(&error.user_message())
+        ))),
+    }
+}
+
+#[route(POST "/tasks/delete-completed")]
+pub async fn delete_completed(cx: &Cx) -> Result<SeeOther> {
+    delete_terminal(cx, "completed", "已完成任务记录", "音频文件已保留").await
+}
+
+#[route(POST "/tasks/delete-failed")]
+pub async fn delete_failed(cx: &Cx) -> Result<SeeOther> {
+    delete_terminal(cx, "failed", "失败任务记录", "失败信息已一并清除").await
+}
+
+async fn delete_terminal(cx: &Cx, status: &str, label: &str, suffix: &str) -> Result<SeeOther> {
+    let state = app(cx);
+    match state.engine.delete_terminal(status).await {
+        Ok(0) => Ok(see_other(format!(
+            "/tasks?msg={}",
+            crate::providers::encode_query(&format!("没有可删除的{label}"))
+        ))),
+        Ok(count) => Ok(see_other(format!(
+            "/tasks?msg={}",
+            crate::providers::encode_query(&format!("已删除 {count} 条{label}，{suffix}"))
         ))),
         Err(error) => Ok(see_other(format!(
             "/tasks?err={}",

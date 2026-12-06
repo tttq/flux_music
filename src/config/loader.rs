@@ -134,9 +134,28 @@ pub fn resolve_config_file(cli: Option<&Path>) -> (PathBuf, bool) {
     (default_config_path(&default_data_dir()), false)
 }
 
+fn has_explicit_config_key(path: &Path, section: &str, key: &str) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(document) = text.parse::<toml::Value>() else {
+        return false;
+    };
+    document
+        .get(section)
+        .and_then(|value| value.get(key))
+        .is_some()
+}
+
 pub fn load(overrides: &CliOverrides) -> Result<LoadedConfig> {
     let (path, _explicit) = resolve_config_file(overrides.config.as_deref());
     let exists = path.exists();
+    // `download_cache_dir` was introduced after older configs were written.
+    // Figment fills a missing key from AppConfig::default(), which points at
+    // the OS home directory and ignores `--data-dir` / the config's data_dir.
+    // Remember whether the key was explicit so we can derive a safe fallback.
+    let explicit_cache_dir =
+        exists && has_explicit_config_key(&path, "paths", "download_cache_dir");
 
     let mut figment = Figment::new().merge(Serialized::defaults(AppConfig::default()));
     if exists {
@@ -147,6 +166,13 @@ pub fn load(overrides: &CliOverrides) -> Result<LoadedConfig> {
     let mut config: AppConfig = figment.extract()?;
     apply_flat_env(&mut config);
     apply_cli(&mut config, overrides);
+    if !explicit_cache_dir || config.paths.download_cache_dir.trim().is_empty() {
+        config.paths.download_cache_dir = Path::new(config.paths.data_dir.trim())
+            .join("download-cache")
+            .to_string_lossy()
+            .into_owned();
+    }
+    migrate_legacy_naming(&mut config);
 
     // Resolve relative paths against the configuration directory.
     let config_dir = path
@@ -163,6 +189,15 @@ pub fn load(overrides: &CliOverrides) -> Result<LoadedConfig> {
         manager: Arc::new(ConfigManager::new(path, config)),
         used_defaults: !exists,
     })
+}
+
+/// Older versions defaulted to `NN - title`. The product now uses the song
+/// title as the file name, so carry that default forward without touching
+/// genuinely customized templates.
+fn migrate_legacy_naming(config: &mut AppConfig) {
+    if config.naming.filename_template.trim() == "{track:02} - {title}" {
+        config.naming.filename_template = "{title}".to_string();
+    }
 }
 
 fn env_string(name: &str) -> Option<String> {
@@ -183,6 +218,17 @@ fn apply_flat_env(config: &mut AppConfig) {
     }
     if let Some(value) = env_string(&format!("{ENV_PREFIX}LOG_LEVEL")) {
         config.basic.log_level = value;
+    }
+    if let Some(value) = env_string(&format!("{ENV_PREFIX}AUTH_USERNAME")) {
+        config.auth.username = value;
+    }
+    if let Some(value) = env_string(&format!("{ENV_PREFIX}AUTH_PASSWORD")) {
+        config.auth.password = value;
+    }
+    if let Some(value) = env_string(&format!("{ENV_PREFIX}AUTH_SESSION_HOURS")) {
+        if let Ok(value) = value.parse::<u64>() {
+            config.auth.session_hours = value;
+        }
     }
     if let Some(value) = env_string(&format!("{ENV_PREFIX}DOWNLOAD_ROOT")) {
         config.paths.download_root = value;
@@ -246,6 +292,19 @@ pub fn validate(config: &AppConfig) -> Result<()> {
     if config.basic.encrypt_key.trim().is_empty() {
         return Err(AppError::config("加密密钥不能为空"));
     }
+    if !config.auth.password.is_empty() {
+        if config.auth.username.trim().is_empty() {
+            return Err(AppError::config("登录账号不能为空"));
+        }
+        if let Some(problem) =
+            crate::config::app_config::AuthConfig::password_problem(&config.auth.password)
+        {
+            return Err(AppError::config(problem));
+        }
+    }
+    if config.auth.session_hours == 0 || config.auth.session_hours > 720 {
+        return Err(AppError::config("登录会话有效期必须在 1 到 720 小时之间"));
+    }
     chrono_tz::Tz::from_str(&config.basic.timezone)
         .map_err(|_| AppError::config(format!("无效的时区：{}", config.basic.timezone)))?;
     paths::validate_template(&config.naming.directory_template)?;
@@ -260,6 +319,9 @@ pub fn validate(config: &AppConfig) -> Result<()> {
         .map_err(|error| AppError::config(format!("音源更新 Cron 表达式无效：{error}")))?;
     if config.source_repo.keep_versions == 0 {
         return Err(AppError::config("音源历史版本保留数量必须大于 0"));
+    }
+    if !(1..=8).contains(&config.source_repo.max_concurrent_syncs) {
+        return Err(AppError::config("音源并行同步数必须在 1 到 8 之间"));
     }
     Ok(())
 }
@@ -277,6 +339,12 @@ pub fn save_to_file(config: &AppConfig, path: &Path) -> Result<()> {
     }
     let temp = path.with_extension("toml.tmp");
     std::fs::write(&temp, body)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // 配置中包含登录密码与账号加密密钥，只允许当前用户读写。
+        let _ = std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600));
+    }
     std::fs::rename(&temp, path)?;
     Ok(())
 }
@@ -312,6 +380,66 @@ mod tests {
     }
 
     #[test]
+    fn legacy_config_cache_dir_follows_data_dir() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let data_dir = dir.path().join("appdata");
+        std::fs::write(
+            &path,
+            format!(
+                "[paths]\ndata_dir = \"{}\"\ndownload_root = \"{}\"\n",
+                data_dir.to_string_lossy().replace('\\', "/"),
+                dir.path()
+                    .join("music")
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            ),
+        )
+        .unwrap();
+
+        let loaded = load(&CliOverrides {
+            config: Some(path),
+            ..Default::default()
+        })
+        .unwrap();
+        let config = loaded.manager.snapshot();
+        assert_eq!(
+            Path::new(&config.paths.download_cache_dir),
+            data_dir.join("download-cache")
+        );
+    }
+
+    #[test]
+    fn empty_cache_dir_falls_back_to_data_dir_when_resolving() {
+        let mut config = AppConfig::default();
+        config.paths.data_dir = "/var/lib/flux-music".to_string();
+        config.paths.download_cache_dir.clear();
+        let resolved =
+            paths::resolve_paths(&config, Path::new("/var/lib/flux-music")).expect("paths resolve");
+        assert_eq!(
+            resolved.download_cache_dir,
+            Path::new("/var/lib/flux-music/download-cache")
+        );
+    }
+
+    #[test]
+    fn legacy_default_filename_template_is_migrated() {
+        let mut config = AppConfig::default();
+        config.naming.filename_template = "{track:02} - {title}".to_string();
+        migrate_legacy_naming(&mut config);
+        assert_eq!(config.naming.filename_template, "{title}");
+    }
+
+    #[test]
+    fn custom_filename_template_is_kept() {
+        let mut config = AppConfig::default();
+        config.naming.filename_template = "{artist} - {title}".to_string();
+        migrate_legacy_naming(&mut config);
+        assert_eq!(config.naming.filename_template, "{artist} - {title}");
+    }
+
+    #[test]
     fn invalid_template_is_rejected() {
         let mut config = AppConfig::default();
         config.naming.filename_template = "{nope}".to_string();
@@ -323,6 +451,33 @@ mod tests {
         let mut config = AppConfig::default();
         config.source_repo.update_cron = "not a cron".to_string();
         assert!(validate(&config).is_err());
+    }
+
+    #[test]
+    fn auth_password_minimum_is_validated() {
+        let mut config = AppConfig::default();
+        config.auth.password = "short".to_string();
+        assert!(validate(&config).is_err());
+        config.auth.password = "x".repeat(crate::config::app_config::MIN_PASSWORD_CHARS);
+        assert!(validate(&config).is_ok());
+    }
+
+    #[test]
+    fn legacy_source_repo_defaults_to_parallel_syncs() {
+        let repo: crate::config::app_config::SourceRepoConfig =
+            toml::from_str("repo_url = \"https://github.com/pdone/lx-music-source\"").unwrap();
+        assert_eq!(repo.max_concurrent_syncs, 4);
+    }
+
+    #[test]
+    fn parallel_sync_limit_is_validated() {
+        let mut config = AppConfig::default();
+        config.source_repo.max_concurrent_syncs = 0;
+        assert!(validate(&config).is_err());
+        config.source_repo.max_concurrent_syncs = 9;
+        assert!(validate(&config).is_err());
+        config.source_repo.max_concurrent_syncs = 8;
+        assert!(validate(&config).is_ok());
     }
 
     fn load_with_overrides(overrides: &CliOverrides) -> AppConfig {

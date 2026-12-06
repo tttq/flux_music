@@ -66,7 +66,7 @@ pub async fn page(cx: &Cx) -> Result<Html<String>> {
     </div>
   </div>
   <div class="card">
-    <h2>下载与命名</h2><p class="sub">并发、限速与目录模板。</p>
+    <h2>下载与命名</h2><p class="sub">并发、分片、限速与目录模板。</p>
     <div class="form-grid">
       <div><label class="field">并发任务数</label><input type="number" name="max_concurrent" min="1" max="32" value="{max_concurrent}"></div>
       <div><label class="field">默认音质</label><select name="default_quality">{quality_options}</select></div>
@@ -75,7 +75,7 @@ pub async fn page(cx: &Cx) -> Result<Html<String>> {
       <div><label class="field">失败重试次数</label><input type="number" name="max_retries" min="0" max="10" value="{max_retries}"></div>
       <div><label class="field">归档容量上限 MB（0 不限）</label><input type="number" name="archive_max_mb" min="0" value="{archive_max_mb}"></div>
       <div class="full"><label class="field">目录模板</label><input type="text" name="directory_template" value="{directory_template}"></div>
-      <div class="full"><label class="field">文件名模板</label><input type="text" name="filename_template" value="{filename_template}"></div>
+      <div class="full"><label class="field">文件名模板（默认歌名）</label><input type="text" name="filename_template" value="{filename_template}" placeholder="{{title}}"></div>
     </div>
     <div class="form-grid" style="margin-top:12px">
       <div><label class="field">允许音质降级</label>{allow_downgrade_select}</div>
@@ -90,7 +90,8 @@ pub async fn page(cx: &Cx) -> Result<Html<String>> {
   <h2>路径</h2><p class="sub">支持相对路径与 <span class="mono">${{ENV}}</span> 变量；相对路径基于配置文件所在目录。</p>
   <div class="form-grid">
     <div><label class="field">下载根目录</label><input type="text" name="download_root" value="{download_root}"></div>
-    <div><label class="field">临时目录</label><input type="text" name="temp_dir" value="{temp_dir}"></div>
+    <div><label class="field">下载缓存目录（本机）</label><input type="text" name="download_cache_dir" value="{download_cache_dir}"></div>
+    <div><label class="field">临时目录（旧版兼容）</label><input type="text" name="temp_dir" value="{temp_dir}"></div>
     <div><label class="field">数据目录</label><input type="text" name="data_dir" value="{data_dir}"></div>
     <div><label class="field">数据库文件</label><input type="text" name="database_path" value="{database_path}"></div>
     <div><label class="field">音源缓存目录</label><input type="text" name="source_cache_dir" value="{source_cache_dir}"></div>
@@ -110,6 +111,7 @@ pub async fn page(cx: &Cx) -> Result<Html<String>> {
       <div><label class="field">测试超时（秒）</label><input type="number" name="test_timeout_secs" min="5" max="120" value="{test_timeout_secs}"></div>
       <div><label class="field">最少搜索结果数</label><input type="number" name="min_search_results" min="1" max="50" value="{min_search_results}"></div>
       <div><label class="field">连续失败暂停阈值</label><input type="number" name="max_consecutive_failures" min="1" max="20" value="{max_consecutive_failures}"></div>
+      <div><label class="field">音源并行同步数</label><input type="number" name="max_concurrent_syncs" min="1" max="8" value="{max_concurrent_syncs}"><div class="muted small" style="margin-top:4px">1-8，默认 4；并行下载并健康检查</div></div>
     </div>
     <div class="form-grid" style="margin-top:12px">
       <div><label class="field">自动更新音源</label>{auto_update_select}</div>
@@ -130,8 +132,55 @@ pub async fn page(cx: &Cx) -> Result<Html<String>> {
   <button class="btn primary">保存设置</button>
   <span class="muted small">修改监听地址、数据库路径、日志级别或加密密钥后需要重启服务。</span>
 </div>
-</form>"#,
+</form>
+
+<div class="card section" style="margin-top:20px">
+  <h2>音乐索引与歌单文件</h2>
+  <p class="sub">索引按“歌曲 + 音质”记录已完成文件，下载前命中会直接完成任务。歌单文件默认写入音乐库的 <span class="mono">{playlist_dir}</span> 目录，供飞牛音乐、Navidrome、Jellyfin 扫描。</p>
+  <p>当前索引：<strong>{index_count}</strong> 首。下载缓存：<span class="mono">{resolved_cache}</span></p>
+  <form method="post" class="actions">
+    <button class="btn" type="submit" formaction="/settings/music-index/clear" onclick="return confirm('仅清除音乐索引，不会删除音频文件、歌单或下载任务。继续？')">清除音乐索引</button>
+    <button class="btn" type="submit" formaction="/settings/music-index/rebuild" onclick="return confirm('将递归扫描下载根目录并重建全部音乐索引，可能需要一些时间。继续？')">扫描并重构音乐索引</button>
+    <button class="btn" type="submit" formaction="/settings/playlists/sync">立即同步歌单文件</button>
+  </form>
+  <p class="muted small" style="margin:10px 0 0">重构只读取音频元数据；可识别 FLAC、MP3、M4A、AAC、OGG、OPUS、WAV、APE 等格式，并跳过 <span class="mono">Playlists</span>、隐藏目录和 <span class="mono">.part</span> 临时文件。</p>
+</div>
+
+<div class="card section" style="margin-top:20px">
+  <h2>登录账号</h2>
+  <p class="sub">当前账号：<span class="mono">{auth_username}</span>。修改后所有已登录设备都需要重新登录。</p>
+  <form method="post" action="/settings/auth">
+    <div class="form-grid">
+      <div><label class="field">当前密码</label><input type="password" name="current_password" autocomplete="current-password" required></div>
+      <div><label class="field">登录账号</label><input type="text" name="username" value="{auth_username}" autocomplete="username" required></div>
+      <div><label class="field">新密码（留空则不修改）</label><input id="settings-new-password" type="password" name="new_password" minlength="8" autocomplete="new-password" placeholder="至少 8 个字符"></div>
+      <div><label class="field">确认新密码</label><input id="settings-confirm-password" type="password" name="confirm_password" minlength="8" autocomplete="new-password"></div>
+    </div>
+    <div class="actions" style="margin-top:14px">
+      <button class="btn primary" type="submit">更新账号密码</button>
+      <button class="btn" type="button" onclick="fillSettingsPassword()">生成随机密码</button>
+    </div>
+    <p class="muted small" style="margin:10px 0 0">密码至少 8 位。修改成功后当前会话会退出，请使用新账号密码重新登录。</p>
+  </form>
+  <form method="post" action="/logout" style="margin-top:14px">
+    <button class="btn danger" type="submit">退出登录</button>
+  </form>
+</div>
+<script>
+function fillSettingsPassword() {{
+  var chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*()-_=+';
+  var bytes = new Uint32Array(40);
+  crypto.getRandomValues(bytes);
+  var value = '';
+  for (var i = 0; i < bytes.length; i++) value += chars[bytes[i] % chars.length];
+  var password = document.getElementById('settings-new-password');
+  var confirm = document.getElementById('settings-confirm-password');
+  if (password) {{ password.value = value; password.type = 'text'; password.focus(); password.select(); }}
+  if (confirm) confirm.value = value;
+}}
+</script>"#,
         config_path = render::esc(&config_path),
+        auth_username = render::attr(&cfg.auth.username),
         flash = render::flash(query.msg.as_deref(), query.err.as_deref()),
         bind = render::attr(&cfg.basic.bind_address),
         timezone = render::attr(&cfg.basic.timezone),
@@ -150,6 +199,7 @@ pub async fn page(cx: &Cx) -> Result<Html<String>> {
         verify_downloads_select = yes_no("verify_downloads", cfg.download.verify_downloads),
         sanitize_filename_select = yes_no("sanitize_filename", cfg.naming.sanitize_filename),
         download_root = render::attr(&cfg.paths.download_root),
+        download_cache_dir = render::attr(&cfg.paths.download_cache_dir),
         temp_dir = render::attr(&cfg.paths.temp_dir),
         data_dir = render::attr(&cfg.paths.data_dir),
         database_path = render::attr(&cfg.paths.database_path),
@@ -173,11 +223,20 @@ pub async fn page(cx: &Cx) -> Result<Html<String>> {
         test_timeout_secs = cfg.source_repo.test_timeout_secs,
         min_search_results = cfg.source_repo.min_search_results,
         max_consecutive_failures = cfg.source_repo.max_consecutive_failures,
+        max_concurrent_syncs = cfg.source_repo.max_concurrent_syncs,
         auto_update_select = yes_no("auto_update", cfg.source_repo.auto_update),
         auto_rollback_select = yes_no("auto_rollback", cfg.source_repo.auto_rollback),
         proxy = render::attr(&cfg.network.proxy),
         request_timeout = cfg.network.request_timeout,
         min_request_interval = cfg.network.min_request_interval,
+        index_count = state.music_index.count(),
+        playlist_dir = crate::library::playlists::PLAYLIST_DIR,
+        resolved_cache = render::esc(
+            &resolved
+                .as_ref()
+                .map(|paths| paths.download_cache_dir.to_string_lossy().to_string())
+                .unwrap_or_else(|| "—".to_string())
+        ),
     );
 
     Ok(Html(render::shell(
@@ -209,6 +268,7 @@ pub struct SettingsForm {
     pub verify_downloads: Option<String>,
     pub sanitize_filename: Option<String>,
     pub download_root: Option<String>,
+    pub download_cache_dir: Option<String>,
     pub temp_dir: Option<String>,
     pub data_dir: Option<String>,
     pub database_path: Option<String>,
@@ -220,6 +280,7 @@ pub struct SettingsForm {
     pub test_timeout_secs: Option<u64>,
     pub min_search_results: Option<usize>,
     pub max_consecutive_failures: Option<u32>,
+    pub max_concurrent_syncs: Option<usize>,
     pub auto_update: Option<String>,
     pub auto_rollback: Option<String>,
     pub proxy: Option<String>,
@@ -294,6 +355,12 @@ pub async fn save(cx: &Cx, Form(form): Form<SettingsForm>) -> Result<SeeOther> {
     if let Some(value) = form.download_root.filter(|value| !value.trim().is_empty()) {
         cfg.paths.download_root = value.trim().to_string();
     }
+    if let Some(value) = form
+        .download_cache_dir
+        .filter(|value| !value.trim().is_empty())
+    {
+        cfg.paths.download_cache_dir = value.trim().to_string();
+    }
     if let Some(value) = form.temp_dir.filter(|value| !value.trim().is_empty()) {
         cfg.paths.temp_dir = value.trim().to_string();
     }
@@ -335,6 +402,9 @@ pub async fn save(cx: &Cx, Form(form): Form<SettingsForm>) -> Result<SeeOther> {
     }
     if let Some(value) = form.max_consecutive_failures {
         cfg.source_repo.max_consecutive_failures = value.clamp(1, 50);
+    }
+    if let Some(value) = form.max_concurrent_syncs {
+        cfg.source_repo.max_concurrent_syncs = value.clamp(1, 8);
     }
     if let Some(value) = flag(&form.auto_update) {
         cfg.source_repo.auto_update = value;
@@ -381,6 +451,89 @@ pub async fn reset_paths(cx: &Cx) -> Result<SeeOther> {
     cfg.paths = crate::config::app_config::AppConfig::default().paths;
     match state.config.replace(cfg) {
         Ok(_) => Ok(see_other("/settings?msg=路径已恢复默认值，重启后完全生效")),
+        Err(error) => Ok(see_other(format!(
+            "/settings?err={}",
+            crate::providers::encode_query(&error.user_message())
+        ))),
+    }
+}
+
+#[route(POST "/settings/music-index/clear")]
+pub async fn clear_music_index(cx: &Cx) -> Result<SeeOther> {
+    let state = app(cx);
+    match state.music_index.clear().await {
+        Ok(removed) => {
+            state.playlist_files.notify_change();
+            let message = format!("已清除音乐索引 {removed} 条；音频文件和歌单均未删除");
+            Ok(see_other(format!(
+                "/settings?msg={}",
+                crate::providers::encode_query(&message)
+            )))
+        }
+        Err(error) => Ok(see_other(format!(
+            "/settings?err={}",
+            crate::providers::encode_query(&error.user_message())
+        ))),
+    }
+}
+
+#[route(POST "/settings/music-index/rebuild")]
+pub async fn rebuild_music_index(cx: &Cx) -> Result<SeeOther> {
+    let state = app(cx);
+    let root = match state.config.resolved_paths() {
+        Ok(paths) => paths.download_root,
+        Err(error) => {
+            return Ok(see_other(format!(
+                "/settings?err={}",
+                crate::providers::encode_query(&error.user_message())
+            )))
+        }
+    };
+    match state.music_index.rebuild(&root).await {
+        Ok(report) => {
+            state.playlist_files.notify_change();
+            let mut message = report.summary();
+            if !report.error_samples.is_empty() {
+                message.push_str("；示例：");
+                message.push_str(&report.error_samples.join("；"));
+            }
+            Ok(see_other(format!(
+                "/settings?msg={}",
+                crate::providers::encode_query(&message)
+            )))
+        }
+        Err(error) => Ok(see_other(format!(
+            "/settings?err={}",
+            crate::providers::encode_query(&error.user_message())
+        ))),
+    }
+}
+
+#[route(POST "/settings/playlists/sync")]
+pub async fn sync_playlists(cx: &Cx) -> Result<SeeOther> {
+    let state = app(cx);
+    match state.playlist_files.sync_all().await {
+        Ok(report) => {
+            let mut message = format!(
+                "已同步 {} 个歌单：写入 {} 个，未变化 {} 个，导出 {} 首，缺失 {} 首",
+                report.playlists,
+                report.written,
+                report.unchanged,
+                report.exported_tracks,
+                report.missing_tracks
+            );
+            if report.removed > 0 {
+                message.push_str(&format!("，清理旧文件 {} 个", report.removed));
+            }
+            if !report.errors.is_empty() {
+                message.push_str("；部分失败：");
+                message.push_str(&report.errors.join("；"));
+            }
+            Ok(see_other(format!(
+                "/settings?msg={}",
+                crate::providers::encode_query(&message)
+            )))
+        }
         Err(error) => Ok(see_other(format!(
             "/settings?err={}",
             crate::providers::encode_query(&error.user_message())

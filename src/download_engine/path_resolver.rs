@@ -5,7 +5,10 @@ use std::path::{Path, PathBuf};
 use crate::{
     config::{
         app_config::{AppConfig, ResolvedPaths},
-        paths::{render_template, safe_join, sanitize_relative_path, TemplateVars},
+        paths::{
+            render_template, safe_join, sanitize_filename_component, sanitize_relative_path,
+            TemplateVars,
+        },
     },
     core::{Quality, Track},
     error::Result,
@@ -96,10 +99,15 @@ pub fn resolve(
         safe_join(&base, &directory_relative)?
     };
 
-    let mut filename = render_template(&config.naming.filename_template, &vars, true);
-    if filename.trim().is_empty() {
-        filename = format!("{} - {}", track.title, track.artist);
-    }
+    let raw_filename = render_template(&config.naming.filename_template, &vars, false);
+    let mut filename = if raw_filename.trim().is_empty() {
+        sanitize_filename_component(
+            &format!("{} - {}", track.title, track.artist),
+            config.naming.sanitize_filename,
+        )
+    } else {
+        sanitize_filename_component(&raw_filename, config.naming.sanitize_filename)
+    };
     let lower = filename.to_ascii_lowercase();
     if !lower.ends_with(&format!(".{ext}")) {
         filename.push('.');
@@ -131,6 +139,7 @@ mod tests {
         ResolvedPaths {
             download_root: root.to_path_buf(),
             temp_dir: root.join(".temp"),
+            download_cache_dir: root.join("download-cache"),
             data_dir: root.to_path_buf(),
             database_path: root.join("music.db"),
             source_cache_dir: root.join("sources"),
@@ -156,12 +165,33 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(destination
-            .path
-            .ends_with("周杰伦/范特西/01 - 爱在西元前.flac"));
+        assert!(destination.path.ends_with("周杰伦/范特西/爱在西元前.flac"));
         assert_eq!(destination.lyric_path.extension().unwrap(), "lrc");
         assert_eq!(destination.cover_path.file_name().unwrap(), "cover.jpg");
         assert!(destination.part_path().to_string_lossy().contains(".part"));
+    }
+
+    #[test]
+    fn title_is_one_filename_component() {
+        let root = std::env::temp_dir().join("musicdl-path-title-test");
+        let config = AppConfig::default();
+        let mut track = Track::new("1", MusicPlatform::Netease, "A/B:C", "歌手");
+        track.album = "专辑".to_string();
+        let destination = resolve(
+            &config,
+            &paths(&root),
+            &track,
+            "歌单",
+            Quality::Lossless,
+            "flac",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            destination.path.file_name().unwrap().to_string_lossy(),
+            "A_B_C.flac"
+        );
+        assert_eq!(destination.path.parent().unwrap(), root.join("歌手/专辑"));
     }
 
     #[test]

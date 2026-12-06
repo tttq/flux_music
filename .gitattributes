@@ -1,0 +1,7 @@
+* text=auto
+
+*.sh text eol=lf
+deploy/fnos/cmd/* text eol=lf
+deploy/fnos/build.py text eol=lf
+deploy/fnos/manifest.in text eol=lf
+.github/workflows/*.yml text eol=lf

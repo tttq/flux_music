@@ -43,10 +43,6 @@ fn format_duration(seconds: u32) -> String {
     }
 }
 
-fn m3u_text(value: &str) -> String {
-    value.replace(['\r', '\n'], " ")
-}
-
 fn cover(playlist: &SavedPlaylist, class: &str) -> String {
     match &playlist.cover_url {
         Some(url) if !url.trim().is_empty() => format!(
@@ -280,14 +276,15 @@ pub async fn page(cx: &Cx) -> Result<Html<String>> {
   </div>
   <div class="card">
     <h2>导入网易云 CSV</h2>
-    <p class="sub">选择网易云导出的 CSV，或直接粘贴内容。需要包含歌名、歌手与歌曲ID列。</p>
+    <p class="sub">选择网易云导出的 CSV，或直接粘贴内容。需要包含歌名、歌手与歌曲ID列；详情接口不可用时仍会保留 CSV 基础信息导入。</p>
     <form method="post" action="/playlists/import-csv">
       <label class="field">CSV 文件</label>
-      <input type="file" accept=".csv,text/csv" onchange="loadCsvFile(this,'csv-text')">
+      <input type="file" accept=".csv,text/csv" onchange="loadCsvFile(this,'csv-text','csv-name')">
       <label class="field" style="margin-top:10px">CSV 内容</label>
       <textarea id="csv-text" name="csv" rows="4" required placeholder="歌曲名称,歌手,歌曲ID"></textarea>
-      <label class="field" style="margin-top:10px">歌单名称（可选）</label>
-      <input type="text" name="name" placeholder="留空则按导入时间命名">
+      <label class="field" style="margin-top:10px">歌单名称（默认 CSV 文件名）</label>
+      <input type="text" id="csv-name" name="name" placeholder="默认使用 CSV 文件名">
+      <input type="hidden" id="csv-filename" name="filename">
       <div class="actions" style="margin-top:14px"><button class="btn primary">导入 CSV</button></div>
     </form>
   </div>
@@ -296,7 +293,8 @@ pub async fn page(cx: &Cx) -> Result<Html<String>> {
     <dl class="kv">
       <dt>默认榜单</dt><dd>QQ 音乐热歌、新歌、飙升、流行指数榜，无需登录，打开后自动同步</dd>
       <dt>支持链接</dt><dd>网易云歌单、QQ 音乐歌单、taoge 分享链接、<span class="mono">platform:id</span></dd>
-      <dt>CSV 列名</dt><dd>歌名 / 歌曲名称、歌手 / artist、歌曲ID / song_id</dd>
+      <dt>CSV 列名</dt><dd>歌名 / 歌曲名称、歌手 / artist、歌曲ID / song_id，专辑和时长可选</dd>
+      <dt>详情补全</dt><dd>优先使用网易云详情；接口失败时保留 CSV 中的歌名、歌手、专辑与时长，音质从 128k 起</dd>
       <dt>重复导入</dt><dd>同一分享链接会更新歌曲与封面；CSV 每次生成一个新歌单</dd>
       <dt>账号歌单</dt><dd>只保存列表快照，打开详情时再读取完整歌曲</dd>
     </dl>
@@ -419,6 +417,7 @@ pub async fn refresh(cx: &Cx, Form(form): Form<RefreshForm>) -> Result<SeeOther>
             message.push_str("；未完成：");
             message.push_str(&errors.join("；"));
         }
+        state.playlist_files.notify_change();
         state
             .progress
             .finish(&job, success && errors.is_empty(), &message);
@@ -444,6 +443,7 @@ pub async fn import(cx: &Cx, Form(form): Form<ImportForm>) -> Result<SeeOther> {
             crate::providers::encode_query(&report.errors.join("；"))
         )));
     }
+    state.playlist_files.notify_change();
     let names = report
         .imported
         .iter()
@@ -473,20 +473,44 @@ pub struct CsvImportForm {
     #[serde(default)]
     pub name: String,
     #[serde(default)]
+    pub filename: String,
+    #[serde(default)]
     pub csv: String,
+}
+
+/// Uses the selected CSV file name as the playlist name, falling back to the
+/// manual name field when the browser does not provide a file name.
+fn csv_playlist_name(name: &str, filename: &str) -> String {
+    let name = name.trim();
+    if !name.is_empty() {
+        return name.to_string();
+    }
+    let base = filename
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(filename)
+        .trim();
+    let stem = if base.to_ascii_lowercase().ends_with(".csv") {
+        base[..base.len() - 4].trim()
+    } else {
+        base
+    };
+    stem.to_string()
 }
 
 #[route(POST "/playlists/import-csv")]
 pub async fn import_csv(cx: &Cx, Form(form): Form<CsvImportForm>) -> Result<SeeOther> {
     let state = app(cx);
-    match state.playlists.import_csv(&form.name, &form.csv).await {
+    let name = csv_playlist_name(&form.name, &form.filename);
+    match state.playlists.import_csv(&name, &form.csv).await {
         Ok(report) => {
+            state.playlist_files.notify_change();
             let mut message = format!(
                 "已导入《{}》{} 首",
                 report.playlist.name, report.playlist.track_count
             );
-            if report.skipped > 0 {
-                message.push_str(&format!("，跳过 {} 首未匹配歌曲", report.skipped));
+            if report.fallback > 0 {
+                message.push_str(&format!("，其中 {} 首暂用 CSV 基础信息", report.fallback));
             }
             Ok(see_other(format!(
                 "/playlists/{}?msg={}",
@@ -662,7 +686,7 @@ pub async fn detail(cx: &Cx) -> Result<Html<String>> {
       <form method="post" action="/playlists/{id}/cache" class="inline-form">
         <button class="btn">下载全部到缓存</button>
       </form>
-      <a class="btn" href="/playlists/{id}/export-m3u8" title="导出本地已有歌曲，供飞牛音乐/Navidrome/Jellyfin 使用">导出 M3U8</a>
+      <a class="btn" href="/playlists/{id}/export-m3u8" title="立即刷新本地已有歌曲的歌单文件，供飞牛音乐/Navidrome/Jellyfin 读取">刷新歌单文件</a>
       {delete_html}
     </div>
   </div>
@@ -732,51 +756,23 @@ pub async fn export_m3u8(cx: &Cx) -> Result<SeeOther> {
             )))
         }
     };
-    let paths = state.config.resolved_paths()?;
-    let playlist_dir = paths.download_root.join("Playlists");
-    std::fs::create_dir_all(&playlist_dir).map_err(|error| {
-        crate::error::AppError::internal(format!("无法创建歌单导出目录：{error}"))
-    })?;
-    let safe_name = crate::config::paths::sanitize_component(&playlist.name);
-    let target = playlist_dir.join(format!("{safe_name}.m3u8"));
-
-    let mut body = String::from("#EXTM3U\n");
-    body.push_str(&format!("#PLAYLIST:{}\n", m3u_text(&playlist.name)));
-    let mut exported = 0usize;
-    let mut missing = 0usize;
-    for track in &playlist.tracks {
-        match state.engine.local_path(track) {
-            Some(path) => {
-                let relative = path
-                    .strip_prefix(&paths.download_root)
-                    .map(|value| format!("../{}", value.to_string_lossy().replace('\\', "/")))
-                    .unwrap_or_else(|_| path.to_string_lossy().replace('\\', "/"));
-                body.push_str(&format!(
-                    "#EXTINF:{},{}\n{}\n",
-                    track.duration_secs,
-                    m3u_text(&track.display_name()),
-                    relative
-                ));
-                exported += 1;
-            }
-            None => {
-                body.push_str(&format!("# MISSING: {}\n", m3u_text(&track.display_name())));
-                missing += 1;
-            }
-        }
+    match state.playlist_files.sync_playlist(&playlist).await {
+        Ok(report) => Ok(see_other(format!(
+            "/playlists/{}?msg={}",
+            playlist.id,
+            crate::providers::encode_query(&format!(
+                "已生成 {} 首本地歌曲到 {}，{} 首尚未下载",
+                report.exported,
+                report.path.display(),
+                report.missing
+            ))
+        ))),
+        Err(error) => Ok(see_other(format!(
+            "/playlists/{}?err={}",
+            playlist.id,
+            crate::providers::encode_query(&error.user_message())
+        ))),
     }
-    std::fs::write(&target, body)
-        .map_err(|error| crate::error::AppError::internal(format!("写入 M3U8 失败：{error}")))?;
-    Ok(see_other(format!(
-        "/playlists/{}?msg={}",
-        playlist.id,
-        crate::providers::encode_query(&format!(
-            "已导出 {} 首本地歌曲到 {}，{} 首尚未下载",
-            exported,
-            target.display(),
-            missing
-        ))
-    )))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1002,11 +998,14 @@ pub async fn import_local(cx: &Cx) -> Result<SeeOther> {
     let state = app(cx);
     let id = playlist_id(cx).to_string();
     match state.playlists.import_account_to_local(&id).await {
-        Ok(playlist) => Ok(see_other(format!(
-            "/playlists/{}?msg={}",
-            playlist.id,
-            crate::providers::encode_query("已复制为本地歌单，可独立下载与编辑")
-        ))),
+        Ok(playlist) => {
+            state.playlist_files.notify_change();
+            Ok(see_other(format!(
+                "/playlists/{}?msg={}",
+                playlist.id,
+                crate::providers::encode_query("已复制为本地歌单，可独立下载与编辑")
+            )))
+        }
         Err(error) => Ok(see_other(format!(
             "/playlists?tab=account&err={}",
             crate::providers::encode_query(&error.user_message())
@@ -1025,15 +1024,21 @@ pub async fn import_local_all(cx: &Cx, Form(form): Form<ImportLocalAllForm>) -> 
     let state = app(cx);
     let platform = MusicPlatform::from_str(form.platform.trim()).ok();
     match state.playlists.import_all_account_playlists(platform).await {
-        Ok((count, errors)) if errors.is_empty() => Ok(see_other(format!(
-            "/playlists?tab=local&msg={}",
-            crate::providers::encode_query(&format!("已导入 {count} 个账号歌单到本地"))
-        ))),
-        Ok((count, errors)) => Ok(see_other(format!(
-            "/playlists?tab=local&msg={}&err={}",
-            crate::providers::encode_query(&format!("已导入 {count} 个账号歌单")),
-            crate::providers::encode_query(&errors.join("；"))
-        ))),
+        Ok((count, errors)) => {
+            state.playlist_files.notify_change();
+            if errors.is_empty() {
+                Ok(see_other(format!(
+                    "/playlists?tab=local&msg={}",
+                    crate::providers::encode_query(&format!("已导入 {count} 个账号歌单到本地"))
+                )))
+            } else {
+                Ok(see_other(format!(
+                    "/playlists?tab=local&msg={}&err={}",
+                    crate::providers::encode_query(&format!("已导入 {count} 个账号歌单")),
+                    crate::providers::encode_query(&errors.join("；"))
+                )))
+            }
+        }
         Err(error) => Ok(see_other(format!(
             "/playlists?tab=account&err={}",
             crate::providers::encode_query(&error.user_message())
@@ -1125,11 +1130,32 @@ pub async fn delete(cx: &Cx) -> Result<SeeOther> {
     let state = app(cx);
     let id = playlist_id(cx).to_string();
     match state.playlists.delete_imported(&id).await {
-        Ok(true) => Ok(see_other("/playlists?tab=local&msg=本地歌单已删除")),
+        Ok(true) => {
+            state.playlist_files.notify_change();
+            Ok(see_other("/playlists?tab=local&msg=本地歌单已删除"))
+        }
         Ok(false) => Ok(see_other("/playlists?tab=local&err=歌单不存在")),
         Err(error) => Ok(see_other(format!(
             "/playlists?tab=local&err={}",
             crate::providers::encode_query(&error.user_message())
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::csv_playlist_name;
+
+    #[test]
+    fn csv_filename_becomes_playlist_name() {
+        assert_eq!(csv_playlist_name("", "周杰伦精选.csv"), "周杰伦精选");
+        assert_eq!(csv_playlist_name("", "我的歌单.CSV"), "我的歌单");
+        assert_eq!(csv_playlist_name("", r"C:\music\通勤歌单.csv"), "通勤歌单");
+    }
+
+    #[test]
+    fn manual_csv_name_wins() {
+        assert_eq!(csv_playlist_name("自定义", "文件.csv"), "自定义");
+        assert_eq!(csv_playlist_name("", "无扩展名"), "无扩展名");
     }
 }

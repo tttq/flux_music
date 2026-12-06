@@ -113,6 +113,7 @@ mod tests {
             "events",
             "lx_source_versions",
             "lx_sources",
+            "music_index",
             "playlists",
             "schedule_runs",
             "schedule_tasks",

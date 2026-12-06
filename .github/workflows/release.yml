@@ -1,0 +1,218 @@
+name: Build and release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version without the leading v, for example 1.0.0"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  meta:
+    name: Resolve version
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="${{ inputs.version }}"
+            VERSION="${VERSION#v}"
+          fi
+          if ! printf '%s' "${VERSION}" | grep -Eq '^[0-9A-Za-z][0-9A-Za-z._+-]*$'; then
+            echo "Invalid version: ${VERSION}" >&2
+            exit 1
+          fi
+          CARGO_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [ "${VERSION}" != "${CARGO_VERSION}" ]; then
+            echo "Version mismatch: release ${VERSION}, Cargo.toml ${CARGO_VERSION}" >&2
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "tag=v${VERSION}" >> "${GITHUB_OUTPUT}"
+
+  test:
+    name: Test
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    name: Build ${{ matrix.artifact }}
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            binary: music-downloader.exe
+            artifact: flux-music-windows-x86_64
+            fnos_platform: ""
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            binary: music-downloader
+            artifact: flux-music-linux-x86_64
+            fnos_platform: x86
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            binary: music-downloader
+            artifact: flux-music-linux-aarch64
+            fnos_platform: arm
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            binary: music-downloader
+            artifact: flux-music-macos-x86_64
+            fnos_platform: ""
+          - os: macos-15
+            target: aarch64-apple-darwin
+            binary: music-downloader
+            artifact: flux-music-macos-aarch64
+            fnos_platform: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Build release binary
+        shell: bash
+        run: cargo build --release --locked --target "${{ matrix.target }}"
+      - name: Package Windows zip
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force package | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.binary }}" "package/"
+          Copy-Item config.example.toml package/
+          Copy-Item Readme.md package/
+          if (Test-Path LICENSE) { Copy-Item LICENSE package/ }
+          $start = @(
+            '@echo off',
+            'cd /d "%~dp0"',
+            'if not exist config.toml copy config.example.toml config.toml >nul',
+            'music-downloader.exe --config config.toml',
+            'pause'
+          )
+          $start | Set-Content -LiteralPath package/start.bat -Encoding ascii
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Compress-Archive -Path "package/*" -DestinationPath "dist/${{ matrix.artifact }}.zip" -Force
+      - name: Package Unix tarball
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p package dist
+          cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" package/
+          cp config.example.toml Readme.md package/
+          [ -f LICENSE ] && cp LICENSE package/ || true
+          cat > package/start.sh <<'EOF'
+          #!/bin/sh
+          cd "$(dirname "$0")"
+          [ -f config.toml ] || cp config.example.toml config.toml
+          exec ./music-downloader --config config.toml
+          EOF
+          chmod +x package/start.sh package/music-downloader
+          tar -C package -czf "dist/${{ matrix.artifact }}.tar.gz" .
+      - name: Upload release package
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}.*
+          if-no-files-found: error
+      - name: Upload raw Linux binary for fnOS
+        if: matrix.fnos_platform != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: fnos-binary-${{ matrix.fnos_platform }}
+          path: target/${{ matrix.target }}/release/${{ matrix.binary }}
+          if-no-files-found: error
+
+  build-fnos:
+    name: Build fnOS ${{ matrix.platform }} FPK
+    needs: [meta, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: x86
+            binary_artifact: fnos-binary-x86
+          - platform: arm
+            binary_artifact: fnos-binary-arm
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download Linux binary
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.binary_artifact }}
+          path: fnos-binary
+      - name: Install fnpack 1.2.3
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL https://static2.fnnas.com/fnpack/fnpack-1.2.3-linux-amd64 -o "${RUNNER_TEMP}/fnpack"
+          echo "54b97fa7b70968c4d05c79840f5daeff508957d0bb2062fdb0376d00d9615c93  ${RUNNER_TEMP}/fnpack" | sha256sum -c -
+          chmod +x "${RUNNER_TEMP}/fnpack"
+      - name: Stage and pack
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 deploy/fnos/build.py \
+            --binary fnos-binary/music-downloader \
+            --platform "${{ matrix.platform }}" \
+            --version "${{ needs.meta.outputs.version }}" \
+            --output dist/fnos \
+            --fnpack "${RUNNER_TEMP}/fnpack"
+      - name: Upload FPK
+        uses: actions/upload-artifact@v4
+        with:
+          name: flux-music-fnos-${{ matrix.platform }}
+          path: dist/fnos/*.fpk
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [meta, build, build-fnos]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: List release assets
+        run: find dist -maxdepth 2 -type f -printf '%P  %s bytes\n' | sort
+      - name: Generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd dist
+          find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+          cat SHA256SUMS
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.meta.outputs.tag }}
+          name: Flux Music ${{ needs.meta.outputs.version }}
+          generate_release_notes: true
+          prerelease: ${{ contains(needs.meta.outputs.version, '-') }}
+          fail_on_unmatched_files: true
+          files: dist/**/*

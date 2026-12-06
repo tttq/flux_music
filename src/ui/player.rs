@@ -1,6 +1,6 @@
 //! Browser playback API and audio stream proxy.
 
-use std::str::FromStr;
+use std::{path::Path, str::FromStr};
 
 use futures_util::TryStreamExt;
 use serde::Deserialize;
@@ -37,6 +37,48 @@ pub struct PlaybackRequest {
     pub quality: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct PrefetchRequest {
+    /// The track currently being played. Its cache fill gates the prefetch so
+    /// preloading does not compete with the active song.
+    #[serde(default)]
+    pub current: Option<Track>,
+    #[serde(default)]
+    pub tracks: Vec<Track>,
+    #[serde(default)]
+    pub quality: Option<String>,
+}
+
+#[route(POST "/api/playback/prefetch")]
+pub async fn prefetch(
+    cx: &Cx,
+    Json(input): Json<PrefetchRequest>,
+) -> Result<Json<serde_json::Value>> {
+    let state = app(cx);
+    let quality = input
+        .quality
+        .as_deref()
+        .and_then(|value| Quality::from_str(value.trim()).ok())
+        .unwrap_or(Quality::Lossless);
+    // Tracks already present in the music library need neither a cache fill
+    // nor an upstream request.
+    let current = input
+        .current
+        .filter(|track| state.engine.local_path(track).is_none());
+    let tracks = input
+        .tracks
+        .into_iter()
+        .filter(|track| state.engine.local_path(track).is_none())
+        .collect::<Vec<_>>();
+    let queued = state
+        .playback
+        .prefetch(state.providers.clone(), current, tracks, quality, 3);
+    Ok(Json(json!({
+        "queued": queued,
+        "limit": 3,
+    })))
+}
+
 #[route(POST "/api/playback")]
 pub async fn resolve(
     cx: &Cx,
@@ -66,9 +108,10 @@ pub async fn resolve(
             .as_deref()
             .and_then(|value| Quality::from_str(value.trim()).ok())
             .unwrap_or(Quality::Lossless);
+        let local_path = state.engine.local_path(&track);
         state
             .playback
-            .create(&state.providers, track, quality)
+            .create(&state.providers, track, quality, local_path)
             .await
     }
     .await;
@@ -132,10 +175,49 @@ pub async fn cached_stream(cx: &Cx) -> Result<Response> {
         .playback
         .cached(key)
         .ok_or_else(|| AppError::NotFound("缓存音频不存在".to_string()))?;
-    let size = entry.size;
-    let mut file = tokio::fs::File::open(&entry.path)
+    stream_audio_file(
+        cx,
+        &entry.path,
+        &entry.ext,
+        "private, max-age=3600",
+        "缓存音频",
+    )
+    .await
+}
+
+/// Serves a completed download from the music library. The path lives only in
+/// the server-side playback session, so the browser never receives a local
+/// filesystem path.
+#[route(GET "/api/playback/local/{session_id}")]
+pub async fn local_stream(cx: &Cx) -> Result<Response> {
+    let state = app(cx);
+    let id = session_id(cx).to_string();
+    let path = state
+        .playback
+        .local_file(&id)
+        .ok_or_else(|| AppError::NotFound("本地播放会话不存在或已过期".to_string()))?;
+    let ext = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("mp3")
+        .to_ascii_lowercase();
+    stream_audio_file(cx, &path, &ext, "private, no-cache", "本地音频").await
+}
+
+async fn stream_audio_file(
+    cx: &Cx,
+    path: &Path,
+    ext: &str,
+    cache_control: &str,
+    label: &str,
+) -> Result<Response> {
+    let size = tokio::fs::metadata(path)
         .await
-        .map_err(|error| AppError::internal(format!("打开缓存音频失败：{error}")))?;
+        .map_err(|error| AppError::internal(format!("读取{label}信息失败：{error}")))?
+        .len();
+    let mut file = tokio::fs::File::open(path)
+        .await
+        .map_err(|error| AppError::internal(format!("打开{label}失败：{error}")))?;
 
     let range = headers(cx)
         .get("range")
@@ -148,7 +230,9 @@ pub async fn cached_stream(cx: &Cx) -> Result<Response> {
                     .status(StatusCode::RANGE_NOT_SATISFIABLE)
                     .header("content-range", format!("bytes */{size}"))
                     .body(Body::empty())
-                    .map_err(|error| AppError::internal(format!("构建缓存响应失败：{error}")))?);
+                    .map_err(|error| {
+                        AppError::internal(format!("构建{label}响应失败：{error}"))
+                    })?);
             }
         }
     } else {
@@ -158,10 +242,10 @@ pub async fn cached_stream(cx: &Cx) -> Result<Response> {
     if start > 0 {
         file.seek(SeekFrom::Start(start))
             .await
-            .map_err(|error| AppError::internal(format!("定位缓存音频失败：{error}")))?;
+            .map_err(|error| AppError::internal(format!("定位{label}失败：{error}")))?;
     }
 
-    let content_type = match entry.ext.to_ascii_lowercase().as_str() {
+    let content_type = match ext.to_ascii_lowercase().as_str() {
         "flac" => "audio/flac",
         "wav" => "audio/wav",
         "m4a" | "aac" => "audio/mp4",
@@ -181,13 +265,13 @@ pub async fn cached_stream(cx: &Cx) -> Result<Response> {
         .header("content-type", content_type)
         .header("content-length", length.to_string())
         .header("accept-ranges", "bytes")
-        .header("cache-control", "private, max-age=3600");
+        .header("cache-control", cache_control);
     if partial {
         builder = builder.header("content-range", format!("bytes {start}-{end}/{size}"));
     }
     Ok(builder
         .body(body)
-        .map_err(|error| AppError::internal(format!("构建缓存响应失败：{error}")))?)
+        .map_err(|error| AppError::internal(format!("构建{label}响应失败：{error}")))?)
 }
 
 fn parse_byte_range(value: &str, size: u64) -> Option<(u64, u64)> {

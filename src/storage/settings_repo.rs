@@ -62,6 +62,9 @@ pub const KEY_LAST_SOURCE_SYNC: &str = "source.last_sync_at";
 pub const KEY_LAST_SOURCE_SYNC_REPORT: &str = "source.last_sync_report";
 pub const KEY_LAST_SOURCE_ERROR: &str = "source.last_error";
 pub const KEY_LAST_BACKUP_AT: &str = "backup.last_at";
+/// Set after the one-time upgrade seed from completed tasks.  Its presence
+/// prevents a user-cleared index from being repopulated on the next restart.
+pub const KEY_MUSIC_INDEX_INITIALIZED: &str = "music.index_initialized";
 
 #[cfg(test)]
 mod tests {

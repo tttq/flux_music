@@ -17,7 +17,7 @@ pub use playlist::{
     parse_playlist_ref, parse_playlist_refs, qq_chart_order, Playlist, PlaylistOrigin, PlaylistRef,
     PlaylistSummary, SavedPlaylist, QQ_DEFAULT_CHARTS,
 };
-pub use playlist_import::{parse_netease_csv, CsvTrack};
+pub use playlist_import::{merge_csv_track, parse_netease_csv, CsvTrack};
 pub use quality::Quality;
 pub use schedule::{ScheduleRun, ScheduleTask, TaskKind};
 pub use source::{

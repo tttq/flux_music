@@ -6,6 +6,7 @@ pub use cache::{CachedAudio, PlaybackCache};
 
 use std::{
     collections::HashMap,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -30,6 +31,9 @@ pub struct PlaybackSession {
     pub id: String,
     pub track: Track,
     pub stream: StreamInfo,
+    /// Set when the ticket points at a completed download in the music
+    /// library. These sessions are served from disk and never hit an upstream.
+    pub local_path: Option<PathBuf>,
     pub created: Instant,
 }
 
@@ -97,8 +101,36 @@ impl PlaybackService {
         providers: &ProviderManager,
         track: Track,
         quality: Quality,
+        local_path: Option<PathBuf>,
     ) -> Result<PlaybackTicket> {
         self.prune();
+
+        // A completed download is the fastest and most reliable source. Serve
+        // it from the music library before looking at caches or upstream APIs.
+        if let Some(local_path) = local_path.filter(|path| local_file_ready(path)) {
+            let id = Uuid::new_v4().to_string();
+            let session = PlaybackSession {
+                id: id.clone(),
+                track: track.clone(),
+                stream: StreamInfo::new("", quality, "本地音乐"),
+                local_path: Some(local_path),
+                created: Instant::now(),
+            };
+            self.insert_session(session);
+            return Ok(PlaybackTicket {
+                id: id.clone(),
+                stream_url: format!("/api/playback/local/{id}"),
+                title: track.title,
+                artist: track.artist,
+                album: track.album,
+                cover_url: track.cover_url,
+                duration_secs: track.duration_secs,
+                quality: quality.key().to_string(),
+                quality_label: "本地音乐".to_string(),
+                expires_in_secs: self.ttl.as_secs(),
+                cached: true,
+            });
+        }
 
         // Prefer an already cached file. A HiRes request may reuse a completed
         // lossless cache: it is locally available and avoids a new upstream
@@ -139,23 +171,10 @@ impl PlaybackService {
             id: id.clone(),
             track: track.clone(),
             stream: stream.clone(),
+            local_path: None,
             created: Instant::now(),
         };
-        {
-            let mut sessions = self.sessions.write();
-            sessions.insert(id.clone(), session);
-            while sessions.len() > MAX_SESSIONS {
-                if let Some(oldest) = sessions
-                    .values()
-                    .min_by_key(|session| session.created)
-                    .map(|session| session.id.clone())
-                {
-                    sessions.remove(&oldest);
-                } else {
-                    break;
-                }
-            }
-        }
+        self.insert_session(session);
         Ok(PlaybackTicket {
             id: id.clone(),
             stream_url: format!("/api/playback/stream/{id}"),
@@ -171,8 +190,91 @@ impl PlaybackService {
         })
     }
 
+    fn insert_session(&self, session: PlaybackSession) {
+        let id = session.id.clone();
+        let mut sessions = self.sessions.write();
+        sessions.insert(id, session);
+        while sessions.len() > MAX_SESSIONS {
+            if let Some(oldest) = sessions
+                .values()
+                .min_by_key(|session| session.created)
+                .map(|session| session.id.clone())
+            {
+                sessions.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Resolves the on-disk file behind a local playback session.
+    pub fn local_file(&self, id: &str) -> Option<PathBuf> {
+        self.get(id).and_then(|session| session.local_path)
+    }
+
     pub fn cached(&self, key: &str) -> Option<CachedAudio> {
         self.cache.get_by_key(key)
+    }
+
+    /// Resolves and caches the next few queue tracks in the background.
+    ///
+    /// The task first waits until the current track's cache fill has finished
+    /// (or disappeared), then resolves each following track and starts its
+    /// cache fill. The HTTP caller returns immediately.
+    pub fn prefetch(
+        &self,
+        providers: Arc<ProviderManager>,
+        current: Option<Track>,
+        tracks: Vec<Track>,
+        quality: Quality,
+        limit: usize,
+    ) -> usize {
+        let mut planned = Vec::new();
+        for track in tracks.into_iter().take(limit.max(1)) {
+            if self.cache.ready(&track, quality).is_some() {
+                continue;
+            }
+            let key = cache::cache_key(&track);
+            if planned
+                .iter()
+                .any(|item: &Track| cache::cache_key(item) == key)
+            {
+                continue;
+            }
+            planned.push(track);
+        }
+        if planned.is_empty() {
+            return 0;
+        }
+        let queued = planned.len();
+        let service = self.clone();
+        tokio::spawn(async move {
+            if let Some(track) = current {
+                // Do not compete with the song that is already playing. If its
+                // cache was not started (for example an M3U8 stream), this
+                // returns immediately and prefetch continues normally.
+                service
+                    .cache
+                    .wait_until_ready(&track, quality, Duration::from_secs(90))
+                    .await;
+            }
+            for track in planned {
+                if service.cache.ready(&track, quality).is_some() {
+                    continue;
+                }
+                match providers.get_music_url_playback(&track, quality).await {
+                    Ok(stream) => {
+                        service
+                            .cache
+                            .spawn_store(service.client.clone(), track, stream);
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, title = %track.title, "预加载歌曲解析失败");
+                    }
+                }
+            }
+        });
+        queued
     }
 
     pub fn get(&self, id: &str) -> Option<PlaybackSession> {
@@ -215,6 +317,13 @@ impl PlaybackService {
     }
 }
 
+fn local_file_ready(path: &Path) -> bool {
+    path.is_file()
+        && std::fs::metadata(path)
+            .map(|metadata| metadata.len() > 0)
+            .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,6 +346,7 @@ mod tests {
             id: id.to_string(),
             track,
             stream: StreamInfo::new("https://example.com/audio.mp3", Quality::High, "test"),
+            local_path: None,
             created,
         }
     }
@@ -270,5 +380,24 @@ mod tests {
         let sessions = service.sessions.read();
         assert_eq!(sessions.len(), 1);
         assert!(sessions.contains_key("fresh"));
+    }
+
+    #[tokio::test]
+    async fn local_library_file_wins_before_cache_and_providers() {
+        let service = service(Duration::from_secs(60));
+        let providers = ProviderManager::new(vec![], None, Duration::ZERO);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("晴天.flac");
+        std::fs::write(&path, b"fake-flac").unwrap();
+        let track = Track::new("1", MusicPlatform::Netease, "晴天", "周杰伦");
+
+        let ticket = service
+            .create(&providers, track, Quality::Lossless, Some(path.clone()))
+            .await
+            .unwrap();
+        assert!(ticket.cached);
+        assert!(ticket.stream_url.starts_with("/api/playback/local/"));
+        assert!(ticket.quality_label.contains("本地音乐"));
+        assert_eq!(service.local_file(&ticket.id), Some(path));
     }
 }

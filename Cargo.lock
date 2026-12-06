@@ -815,7 +815,7 @@ dependencies = [
 
 [[package]]
 name = "flux-music"
-version = "1.0.0"
+version = "1.0.14"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -3245,6 +3245,7 @@ dependencies = [
  "topcoat-router",
  "topcoat-router-macro",
  "topcoat-runtime",
+ "topcoat-session",
  "topcoat-view",
  "topcoat-view-macro",
 ]
@@ -3460,6 +3461,22 @@ dependencies = [
  "topcoat-router",
  "topcoat-view",
  "topcoat-view-macro",
+]
+
+[[package]]
+name = "topcoat-session"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d705011dbdf07ea9e3f74397f177cf3224a2fa0ff600a2514c11837ef04e1858"
+dependencies = [
+ "base64 0.22.1",
+ "getrandom 0.4.3",
+ "sha2 0.11.3",
+ "thiserror",
+ "tokio",
+ "topcoat-cookie",
+ "topcoat-core",
+ "web-time",
 ]
 
 [[package]]

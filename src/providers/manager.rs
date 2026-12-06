@@ -11,8 +11,8 @@ use parking_lot::{Mutex, RwLock};
 
 use crate::{
     core::{
-        AccountProfile, LyricInfo, MusicPlatform, Playlist, PlaylistSummary, Quality, StreamInfo,
-        Track,
+        track::normalize_for_match, AccountProfile, LyricInfo, MusicPlatform, Playlist,
+        PlaylistSummary, Quality, StreamInfo, Track,
     },
     error::{AppError, Result},
     lx_runtime::LxMusicSource,
@@ -278,19 +278,31 @@ impl ProviderManager {
         }
     }
 
-    /// Search every capable LX source and keep all candidates. Used when the
-    /// original platform entry cannot be resolved directly.
+    /// Search every capable LX source in parallel and keep all candidates.
+    /// Used when the original platform entry cannot be resolved directly.
     async fn search_lx_candidates(&self, keyword: &str, page: u32, limit: u32) -> Vec<Track> {
         let sources = self.lx_sources();
-        let mut tracks = Vec::new();
+        let keyword = keyword.to_string();
+        let mut searches = Vec::new();
         for source in sources {
             if !source.supports_search() {
                 continue;
             }
-            match source.search(keyword, page, limit).await {
+            let keyword = keyword.clone();
+            searches.push(async move {
+                let name = source.name.clone();
+                let result = source.search(&keyword, page, limit).await;
+                (name, result)
+            });
+        }
+        let mut tracks = Vec::new();
+        // Sources are independent sandboxes; searching them concurrently cuts
+        // the per-song lookup from N × timeout to roughly one timeout.
+        for (name, result) in futures_util::future::join_all(searches).await {
+            match result {
                 Ok(mut found) => tracks.append(&mut found),
                 Err(error) => {
-                    tracing::debug!(source = %source.name, %error, "LX 搜索候选失败");
+                    tracing::debug!(source = %name, %error, "LX 搜索候选失败");
                 }
             }
         }
@@ -425,7 +437,13 @@ impl ProviderManager {
             return Ok(stream);
         }
         let keyword = format!("{} {}", track.title, track.artist);
-        let candidates = self.search_lx_candidates(&keyword, 1, 10).await;
+        let mut candidates = self.search_lx_candidates(&keyword, 1, 10).await;
+        // Some LX search implementations reject the combined "title artist"
+        // shape; retry with the title alone only when the first lookup found
+        // nothing, so a normal exact search is not duplicated.
+        if candidates.is_empty() && !track.title.trim().is_empty() {
+            candidates = self.search_lx_candidates(track.title.trim(), 1, 10).await;
+        }
         let match_key = track.match_key();
         let mut ordered = candidates
             .iter()
@@ -535,12 +553,120 @@ impl ProviderManager {
 
     /// Playback may fall through every quality when the requested one is not
     /// available. Downloads deliberately keep the one-step downgrade policy.
+    ///
+    /// Playback source order is: local library (handled before this method),
+    /// QQ Music VIP, NetEase Cloud VIP, LX source fallback, then the track's
+    /// own official endpoint as an emergency fallback.
     pub async fn get_music_url_playback(
         &self,
         track: &Track,
         quality: Quality,
     ) -> Result<StreamInfo> {
-        self.get_music_url_mode(track, quality, true).await
+        let mut errors = Vec::new();
+
+        for platform in [MusicPlatform::QQMusic, MusicPlatform::Netease] {
+            let Some(lease) = self.acquire(platform).await else {
+                continue;
+            };
+            let vip = match self.cookies.as_ref() {
+                Some(cookies) => cookies.is_vip(platform).await,
+                None => false,
+            };
+            if !vip {
+                continue;
+            }
+            let Some(provider) = self.official_provider(platform) else {
+                continue;
+            };
+            let candidate = if track.platform == platform {
+                track.clone()
+            } else {
+                match self.find_matching_platform_track(platform, track).await {
+                    Ok(Some(candidate)) => candidate,
+                    Ok(None) => {
+                        errors.push(format!("{} VIP：未找到同一首歌", platform.label()));
+                        continue;
+                    }
+                    Err(error) => {
+                        errors.push(format!(
+                            "{} VIP 搜索：{}",
+                            platform.label(),
+                            error.user_message()
+                        ));
+                        continue;
+                    }
+                }
+            };
+            match self
+                .resolve_official(&provider, &candidate, quality, Some(&lease), true)
+                .await
+            {
+                Ok(stream) => {
+                    self.report_success(&Some(lease)).await;
+                    return Ok(stream);
+                }
+                Err(error) => errors.push(format!(
+                    "{} VIP：{}",
+                    platform.label(),
+                    error.user_message()
+                )),
+            }
+        }
+
+        match self.resolve_lx_fallback(track, quality, true).await {
+            Ok(stream) => return Ok(stream),
+            Err(error) => errors.push(format!("LX 音源：{}", error.user_message())),
+        }
+
+        // If neither VIP account could play the song, keep the previous
+        // anonymous/non-VIP endpoint as a last resort after LX.
+        if track.platform != MusicPlatform::Lx {
+            if let Some(provider) = self.official_provider(track.platform) {
+                let lease = self.acquire(track.platform).await;
+                match self
+                    .resolve_official(&provider, track, quality, lease.as_ref(), true)
+                    .await
+                {
+                    Ok(stream) => {
+                        if let Some(lease) = lease.as_ref() {
+                            self.report_success(&Some(lease.clone())).await;
+                        }
+                        return Ok(stream);
+                    }
+                    Err(error) => errors.push(format!("官方接口：{}", error.user_message())),
+                }
+            }
+        }
+
+        Err(AppError::provider(if errors.is_empty() {
+            "没有可用的音源".to_string()
+        } else {
+            format!("无法获取播放地址：{}", errors.join("；"))
+        }))
+    }
+
+    /// Finds the same song on another platform for the cross-platform VIP
+    /// attempts. Only a normalized title/artist match is accepted, so a
+    /// different song with a similar search result can never be played.
+    async fn find_matching_platform_track(
+        &self,
+        platform: MusicPlatform,
+        track: &Track,
+    ) -> Result<Option<Track>> {
+        let keyword = format!("{} {}", track.title, track.artist);
+        let mut candidates = self.search_platform(platform, &keyword, 1, 10).await?;
+        if !candidates
+            .iter()
+            .any(|candidate| same_song(candidate, track))
+            && !track.title.trim().is_empty()
+        {
+            candidates = self
+                .search_platform(platform, track.title.trim(), 1, 10)
+                .await?;
+        }
+        Ok(candidates
+            .into_iter()
+            .find(|candidate| same_song(candidate, track)))
     }
 
     async fn get_music_url_mode(
@@ -810,6 +936,35 @@ fn source_quality(source: &LxMusicSource) -> Quality {
         .unwrap_or(Quality::Standard)
 }
 
+/// Conservative cross-platform song match: title must be identical after
+/// normalization, artists must overlap, and durations must not be wildly
+/// different. This prevents a VIP account on another platform from playing a
+/// karaoke/live/cover version that merely ranked first in search.
+fn same_song(left: &Track, right: &Track) -> bool {
+    let left_title = normalize_for_match(&left.title);
+    let right_title = normalize_for_match(&right.title);
+    if left_title.is_empty() || left_title != right_title {
+        return false;
+    }
+    let left_artist = normalize_for_match(&left.artist);
+    let right_artist = normalize_for_match(&right.artist);
+    let artist_matches = !left_artist.is_empty()
+        && !right_artist.is_empty()
+        && (left_artist == right_artist
+            || left_artist.contains(&right_artist)
+            || right_artist.contains(&left_artist));
+    if !artist_matches {
+        return false;
+    }
+    if left.duration_secs > 0
+        && right.duration_secs > 0
+        && left.duration_secs.abs_diff(right.duration_secs) > 25
+    {
+        return false;
+    }
+    true
+}
+
 fn lx_source_keys(platform: MusicPlatform) -> &'static [&'static str] {
     match platform {
         MusicPlatform::Netease => &["wy", "wyy", "netease", "163"],
@@ -915,6 +1070,84 @@ mod tests {
         }
     }
 
+    #[derive(Debug)]
+    struct PriorityProvider {
+        platform: MusicPlatform,
+        source: &'static str,
+    }
+
+    #[async_trait]
+    impl MusicProvider for PriorityProvider {
+        fn name(&self) -> &str {
+            self.source
+        }
+
+        fn platform(&self) -> MusicPlatform {
+            self.platform
+        }
+
+        async fn search(
+            &self,
+            _keyword: &str,
+            _page: u32,
+            _limit: u32,
+            _cookie: Option<&str>,
+        ) -> Result<Vec<Track>> {
+            Ok(vec![
+                Track::new("same", self.platform, "晴天", "周杰伦").with_duration(269)
+            ])
+        }
+
+        async fn get_music_url(
+            &self,
+            _track: &Track,
+            quality: Quality,
+            _cookie: Option<&str>,
+        ) -> Result<StreamInfo> {
+            Ok(StreamInfo::new(
+                format!("https://example.com/{}.flac", self.source),
+                quality,
+                self.source,
+            ))
+        }
+
+        async fn get_lyric(&self, _track: &Track, _cookie: Option<&str>) -> Result<LyricInfo> {
+            Ok(LyricInfo::default())
+        }
+
+        async fn get_pic(&self, _track: &Track, _cookie: Option<&str>) -> Result<Option<String>> {
+            Ok(None)
+        }
+
+        async fn playlist_detail(&self, _id: &str, _cookie: Option<&str>) -> Result<Playlist> {
+            Err(AppError::provider("not used"))
+        }
+    }
+
+    #[tokio::test]
+    async fn playback_tries_qq_vip_before_netease_vip() {
+        let manager = ProviderManager::new(
+            vec![
+                Arc::new(PriorityProvider {
+                    platform: MusicPlatform::QQMusic,
+                    source: "qq-vip",
+                }),
+                Arc::new(PriorityProvider {
+                    platform: MusicPlatform::Netease,
+                    source: "netease-vip",
+                }),
+            ],
+            Some(Arc::new(StaticStore { vip: true })),
+            Duration::ZERO,
+        );
+        let track = Track::new("n", MusicPlatform::Netease, "晴天", "周杰伦").with_duration(269);
+        let stream = manager
+            .get_music_url_playback(&track, Quality::Lossless)
+            .await
+            .unwrap();
+        assert_eq!(stream.source, "qq-vip");
+    }
+
     #[tokio::test]
     async fn search_falls_back_to_other_platform() {
         let manager = ProviderManager::new(
@@ -996,6 +1229,58 @@ mod tests {
         )
     }
 
+    fn lx_search_source(key: &str, found_id: &str, url: &str) -> Arc<LxMusicSource> {
+        let script = format!(
+            r#"
+            const {{ EVENT_NAMES, on, send }} = globalThis.lx;
+            on(EVENT_NAMES.request, ({{ action, info }}) => {{
+                if (action === 'musicSearch' || action === 'search') {{
+                    return {{ songs: [{{
+                        id: '{found_id}',
+                        name: '晴天',
+                        singer: '周杰伦',
+                        albumName: '叶惠美',
+                        interval: 269
+                    }}] }};
+                }}
+                if (action === 'musicUrl') {{
+                    if (String(info.musicInfo.id) === '{found_id}') {{
+                        return {{ url: '{url}', type: 'flac' }};
+                    }}
+                    return null;
+                }}
+                return null;
+            }});
+            send(EVENT_NAMES.inited, {{
+                status: true,
+                sources: {{ {key}: {{ actions: ['musicSearch', 'musicUrl'] }} }},
+                qualitys: {{ '320k': '320k', flac: 'flac' }}
+            }});
+            "#
+        );
+        let runtime = LxRuntime::with_timeout(
+            &crate::config::app_config::NetworkConfig::default(),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        Arc::new(
+            LxMusicSource::new(
+                "search-source",
+                "search-source",
+                script,
+                ScriptRuntimeInfo {
+                    id: "search-source".to_string(),
+                    name: "search-source".to_string(),
+                    ..Default::default()
+                },
+                Arc::new(runtime),
+                key,
+                Quality::all().to_vec(),
+            )
+            .with_actions(vec!["musicSearch".to_string(), "musicUrl".to_string()]),
+        )
+    }
+
     #[tokio::test]
     async fn lx_resolution_falls_back_to_next_source() {
         let manager = ProviderManager::new(vec![], None, Duration::ZERO);
@@ -1044,6 +1329,23 @@ mod tests {
             .get_music_url(&track, Quality::Lossless)
             .await
             .unwrap();
+        assert_eq!(stream.source, "wy");
+    }
+
+    #[tokio::test]
+    async fn without_account_searches_lx_when_direct_url_fails() {
+        let manager = ProviderManager::new(vec![], None, Duration::ZERO);
+        manager.set_lx_sources(vec![lx_search_source(
+            "wy",
+            "2",
+            "https://example.com/found.flac",
+        )]);
+        let track = Track::new("1", MusicPlatform::Netease, "晴天", "周杰伦");
+        let stream = manager
+            .get_music_url(&track, Quality::Lossless)
+            .await
+            .unwrap();
+        assert_eq!(stream.url, "https://example.com/found.flac");
         assert_eq!(stream.source, "wy");
     }
 
@@ -1134,6 +1436,19 @@ mod tests {
             vec![Quality::Lossless, Quality::High],
             "only one downgrade step is allowed"
         );
+    }
+
+    #[test]
+    fn cross_platform_match_rejects_different_versions() {
+        let original = Track::new("1", MusicPlatform::Netease, "晴天", "周杰伦").with_duration(269);
+        let same = Track::new("2", MusicPlatform::QQMusic, "晴天", "周杰伦").with_duration(270);
+        let live =
+            Track::new("3", MusicPlatform::QQMusic, "晴天 (Live)", "周杰伦").with_duration(269);
+        let other_song =
+            Track::new("4", MusicPlatform::QQMusic, "晴天", "其他歌手").with_duration(269);
+        assert!(same_song(&original, &same));
+        assert!(!same_song(&original, &live));
+        assert!(!same_song(&original, &other_song));
     }
 
     #[test]

@@ -8,8 +8,8 @@ use std::{
 use crate::{
     accounts::service::AccountService,
     core::{
-        parse_netease_csv, parse_playlist_refs, MusicPlatform, Playlist, PlaylistOrigin,
-        SavedPlaylist,
+        merge_csv_track, parse_netease_csv, parse_playlist_refs, MusicPlatform, Playlist,
+        PlaylistOrigin, SavedPlaylist,
     },
     error::{AppError, Result},
     providers::manager::ProviderManager,
@@ -33,7 +33,9 @@ pub struct ImportReport {
 #[derive(Debug, Clone)]
 pub struct CsvImportReport {
     pub playlist: SavedPlaylist,
-    pub skipped: u32,
+    /// Songs imported from CSV metadata because the NetEase detail request
+    /// failed or no longer returns that id.
+    pub fallback: u32,
 }
 
 #[derive(Clone)]
@@ -277,43 +279,41 @@ impl PlaylistService {
     }
 
     /// Imports a NetEase CSV export. Song metadata is resolved through the
-    /// official batch song endpoint; rows without a usable id are reported as
-    /// skipped rather than failing the whole playlist.
+    /// official batch song endpoint; when that endpoint fails (network, rate
+    /// limit, removed songs), the CSV row is still imported with its id, title,
+    /// artist, album and duration instead of failing the whole playlist.
     pub async fn import_csv(&self, name: &str, csv: &str) -> Result<CsvImportReport> {
         let rows = parse_netease_csv(csv)?;
         let ids = rows
             .iter()
-            .filter_map(|row| row.song_id.clone())
+            .map(|row| row.song_id.clone())
             .collect::<HashSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
-        let fetched = if ids.is_empty() {
-            Vec::new()
-        } else {
-            self.providers
-                .tracks_by_ids(MusicPlatform::Netease, &ids)
-                .await?
+        let fetched = match self
+            .providers
+            .tracks_by_ids(MusicPlatform::Netease, &ids)
+            .await
+        {
+            Ok(tracks) => tracks,
+            Err(error) => {
+                tracing::warn!(%error, "网易云 CSV 详情补全失败，改用 CSV 基础信息导入");
+                Vec::new()
+            }
         };
         let mut by_id = fetched
             .into_iter()
             .map(|track| (track.id.clone(), track))
             .collect::<HashMap<_, _>>();
-        let mut tracks = Vec::new();
-        let mut skipped = 0u32;
-        for row in rows {
-            let Some(track) = row.song_id.as_ref().and_then(|id| by_id.remove(id)) else {
-                skipped += 1;
-                continue;
-            };
+        let mut tracks = Vec::with_capacity(rows.len());
+        let mut fallback = 0u32;
+        for (index, row) in rows.into_iter().enumerate() {
+            let detail = by_id.remove(&row.song_id);
+            let (track, used_fallback) = merge_csv_track(&row, detail, (index + 1) as u32);
+            if used_fallback {
+                fallback += 1;
+            }
             tracks.push(track);
-        }
-        if tracks.is_empty() {
-            return Err(AppError::bad_request(
-                "CSV 中没有匹配到歌曲，请确认包含「歌曲ID」列",
-            ));
-        }
-        for (index, track) in tracks.iter_mut().enumerate() {
-            track.track_no = (index + 1) as u32;
         }
         let now = chrono::Local::now();
         let playlist_name = if name.trim().is_empty() {
@@ -327,10 +327,10 @@ impl PlaylistService {
             name: playlist_name,
             cover_url: tracks.first().and_then(|track| track.cover_url.clone()),
             creator: "CSV 导入".to_string(),
-            description: if skipped == 0 {
+            description: if fallback == 0 {
                 "从网易云 CSV 导入".to_string()
             } else {
-                format!("从网易云 CSV 导入，跳过 {skipped} 首无 ID 或未匹配歌曲")
+                format!("从网易云 CSV 导入，{fallback} 首暂未获取到详情，使用 CSV 基础信息")
             },
             track_count: tracks.len() as u32,
             tracks,
@@ -341,7 +341,7 @@ impl PlaylistService {
             .await?;
         Ok(CsvImportReport {
             playlist: saved,
-            skipped,
+            fallback,
         })
     }
 

@@ -1,6 +1,6 @@
 [package]
 name = "flux-music"
-version = "1.0.0"
+version = "1.0.14"
 edition = "2021"
 rust-version = "1.87"
 description = "Rust + Topcoat 音乐批量下载与歌单管理系统"
@@ -15,7 +15,7 @@ name = "music-downloader"
 path = "src/main.rs"
 
 [dependencies]
-topcoat = { version = "0.12.1", default-features = false, features = ["router", "view", "serve"] }
+topcoat = { version = "0.12.1", default-features = false, features = ["router", "view", "serve", "cookie"] }
 
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["rt"] }

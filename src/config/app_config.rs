@@ -18,6 +18,7 @@ pub const ENV_PREFIX: &str = "MUSIC_DL_";
 #[serde(default)]
 pub struct AppConfig {
     pub basic: BasicConfig,
+    pub auth: AuthConfig,
     pub paths: PathsConfig,
     pub naming: NamingConfig,
     pub download: DownloadConfig,
@@ -31,9 +32,11 @@ impl Default for AppConfig {
         let download_root = data_dir.join("downloads");
         Self {
             basic: BasicConfig::default(),
+            auth: AuthConfig::default(),
             paths: PathsConfig {
                 download_root: path_string(&download_root),
                 temp_dir: path_string(&download_root.join(".temp")),
+                download_cache_dir: path_string(&data_dir.join("download-cache")),
                 data_dir: path_string(&data_dir),
                 database_path: path_string(&data_dir.join("music.db")),
                 source_cache_dir: path_string(&data_dir.join("sources")),
@@ -71,6 +74,62 @@ impl Default for BasicConfig {
     }
 }
 
+/// Web 登录账号。密码直接保存在配置文件中，至少 8 个字符。
+///
+/// 首次安装时 `password` 为空，访问 Web 会进入初始化页面；设置完成后
+/// 也可直接修改本段配置并重启应用。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AuthConfig {
+    pub username: String,
+    /// 明文密码，仅保存在本机配置文件中。至少 [`MIN_PASSWORD_CHARS`] 个字符。
+    pub password: String,
+    /// 登录会话有效期，单位小时。
+    pub session_hours: u64,
+}
+
+/// Web 登录密码的最短长度。
+pub const MIN_PASSWORD_CHARS: usize = 8;
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self {
+            username: "admin".to_string(),
+            password: String::new(),
+            session_hours: 168,
+        }
+    }
+}
+
+impl AuthConfig {
+    /// 是否已经完成账号初始化。密码为空或不足 8 位时进入初始化页面。
+    pub fn is_configured(&self) -> bool {
+        !self.username.trim().is_empty() && Self::password_problem(&self.password).is_none()
+    }
+
+    /// 返回密码不合规的原因；合规时返回 `None`。
+    pub fn password_problem(password: &str) -> Option<String> {
+        let length = password.chars().count();
+        if length < MIN_PASSWORD_CHARS {
+            return Some(format!(
+                "登录密码至少需要 {MIN_PASSWORD_CHARS} 个字符（当前 {length} 个）"
+            ));
+        }
+        if password.chars().any(char::is_control) {
+            return Some("登录密码不能包含控制字符".to_string());
+        }
+        if password.len() > 512 {
+            return Some("登录密码不能超过 512 字节".to_string());
+        }
+        None
+    }
+
+    /// 会话有效期，限制在 1 小时到 30 天之间。
+    pub fn session_seconds(&self) -> u64 {
+        self.session_hours.clamp(1, 720) * 3600
+    }
+}
+
 /// All filesystem locations used by the application.
 ///
 /// Values may contain `${ENV_VAR}` references and relative paths, which are
@@ -79,7 +138,13 @@ impl Default for BasicConfig {
 #[serde(default)]
 pub struct PathsConfig {
     pub download_root: String,
+    /// Deprecated: kept for compatibility with old config files. New downloads
+    /// use `download_cache_dir`.
     pub temp_dir: String,
+    /// Local staging directory for in-flight downloads. Every task gets its own
+    /// subdirectory, so a completed song can be published and cleaned without
+    /// touching another task's partial file.
+    pub download_cache_dir: String,
     pub data_dir: String,
     pub database_path: String,
     pub source_cache_dir: String,
@@ -98,7 +163,7 @@ pub struct NamingConfig {
     /// Directory template, e.g. `{artist}/{album}`. Playlists are views over
     /// the same library, not directories that own copies of files.
     pub directory_template: String,
-    /// File name template, e.g. `{track:02} - {title}`.
+    /// File name template. Defaults to the song title, e.g. `{title}`.
     pub filename_template: String,
     /// Strip characters that are illegal on ext4/NTFS/SMB.
     pub sanitize_filename: bool,
@@ -108,7 +173,7 @@ impl Default for NamingConfig {
     fn default() -> Self {
         Self {
             directory_template: "{artist}/{album}".to_string(),
-            filename_template: "{track:02} - {title}".to_string(),
+            filename_template: "{title}".to_string(),
             sanitize_filename: true,
         }
     }
@@ -169,6 +234,8 @@ pub struct SourceRepoConfig {
     pub min_search_results: usize,
     /// Pause auto updates after this many consecutive failures.
     pub max_consecutive_failures: u32,
+    /// Number of sources downloaded and health-checked in parallel.
+    pub max_concurrent_syncs: usize,
 }
 
 impl Default for SourceRepoConfig {
@@ -189,6 +256,7 @@ impl Default for SourceRepoConfig {
             test_timeout_secs: 15,
             min_search_results: 5,
             max_consecutive_failures: 3,
+            max_concurrent_syncs: 4,
         }
     }
 }
@@ -224,6 +292,7 @@ impl Default for NetworkConfig {
 pub struct ResolvedPaths {
     pub download_root: PathBuf,
     pub temp_dir: PathBuf,
+    pub download_cache_dir: PathBuf,
     pub data_dir: PathBuf,
     pub database_path: PathBuf,
     pub source_cache_dir: PathBuf,
@@ -236,6 +305,7 @@ impl ResolvedPaths {
         vec![
             self.download_root.as_path(),
             self.temp_dir.as_path(),
+            self.download_cache_dir.as_path(),
             self.data_dir.as_path(),
             self.source_cache_dir.as_path(),
             self.log_dir.as_path(),

@@ -5,7 +5,7 @@ use std::{
     io::Read,
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
     time::Duration,
@@ -448,26 +448,72 @@ impl SourceService {
         if dirs.is_empty() {
             return Err(AppError::provider("音源仓库为空或目录结构不符合预期"));
         }
-        tracing::info!(count = dirs.len(), "开始逐个同步音源");
-        progress(8, &format!("发现 {} 个音源，开始逐个同步", dirs.len()));
+        let total = dirs.len();
+        let concurrency = config.source_repo.max_concurrent_syncs.clamp(1, 8);
+        tracing::info!(count = total, concurrency, "开始并行同步音源");
+        progress(
+            8,
+            &format!("发现 {total} 个音源，并行同步（并发 {concurrency}）"),
+        );
 
         let mut report = crate::core::SourceSyncReport {
-            total: dirs.len() as u32,
+            total: total as u32,
             ..Default::default()
         };
-        let total = dirs.len().max(1);
-        for (index, id) in dirs.into_iter().enumerate() {
-            let percent = (10 + index * 80 / total).min(99) as u8;
-            progress(
-                percent,
-                &format!("正在同步 {id}（{}/{}）", index + 1, total),
-            );
-            tracing::info!(%id, "同步音源");
-            let script = archive
-                .as_ref()
-                .and_then(|scripts| scripts.get(&id))
-                .map(String::as_str);
-            match self.sync_one(&spec, &id, &config, script).await {
+        let total = total.max(1);
+        use futures_util::stream::{self, StreamExt};
+        let service = self.clone();
+        let spec = Arc::new(spec);
+        let config = Arc::new(config);
+        let archive = Arc::new(archive);
+        let started = Arc::new(AtomicUsize::new(0));
+        let finished = Arc::new(AtomicUsize::new(0));
+        let reported = Arc::new(AtomicUsize::new(8));
+        let progress = Arc::new(progress);
+        let mut outcomes = stream::iter(dirs)
+            .map(|id| {
+                let service = service.clone();
+                let spec = spec.clone();
+                let config = config.clone();
+                let archive = archive.clone();
+                let started = started.clone();
+                let finished = finished.clone();
+                let reported = reported.clone();
+                let progress = progress.clone();
+                async move {
+                    let started_no = started.fetch_add(1, Ordering::Relaxed) + 1;
+                    let start_percent = (10 + started_no.saturating_sub(1) * 80 / total).min(99);
+                    let start_percent = reported
+                        .fetch_max(start_percent, Ordering::Relaxed)
+                        .max(start_percent);
+                    progress.as_ref()(
+                        start_percent as u8,
+                        &format!("并行同步 {id}（已开始 {started_no}/{total}）"),
+                    );
+                    tracing::info!(%id, "同步音源");
+                    let script = archive
+                        .as_ref()
+                        .as_ref()
+                        .and_then(|scripts| scripts.get(&id))
+                        .map(String::as_str);
+                    let outcome = service
+                        .sync_one(spec.as_ref(), &id, config.as_ref(), script)
+                        .await;
+                    let done = finished.fetch_add(1, Ordering::Relaxed) + 1;
+                    let percent = (10 + done * 80 / total).min(99);
+                    let percent = reported.fetch_max(percent, Ordering::Relaxed).max(percent);
+                    progress.as_ref()(percent as u8, &format!("已完成 {id}（{done}/{total}）"));
+                    (id, outcome)
+                }
+            })
+            .buffer_unordered(concurrency)
+            .collect::<Vec<_>>()
+            .await;
+
+        // Keep report lines stable even though workers finish out of order.
+        outcomes.sort_by(|left, right| left.0.cmp(&right.0));
+        for (id, result) in outcomes {
+            match result {
                 Ok(SyncOutcome::Imported) => report.imported += 1,
                 Ok(SyncOutcome::Updated) => report.updated += 1,
                 Ok(SyncOutcome::Unchanged) => report.unchanged += 1,

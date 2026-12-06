@@ -257,6 +257,16 @@ impl TaskRepo {
         Ok(result.rows_affected())
     }
 
+    /// Removes task records by id. Downloaded audio files are deliberately
+    /// left on disk; deleting a queue entry is not the same as deleting media.
+    pub async fn delete(&self, id: &str) -> Result<u64> {
+        let result = sqlx::query("DELETE FROM download_tasks WHERE id = ?1")
+            .bind(id)
+            .execute(&self.db.pool)
+            .await?;
+        Ok(result.rows_affected())
+    }
+
     pub async fn clear_finished(&self) -> Result<u64> {
         let result = sqlx::query(
             "DELETE FROM download_tasks WHERE status IN ('completed','skipped','cancelled','failed')",
@@ -390,5 +400,22 @@ mod tests {
         done.finish(DownloadStatus::Skipped);
         repo.insert(&done).await.unwrap();
         assert_eq!(repo.clear_finished().await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn deletes_only_the_selected_task() {
+        let db = Database::connect_memory().await.unwrap();
+        let repo = TaskRepo::new(db);
+        let first = task("b", "A");
+        let second = task("b", "B");
+        repo.insert_many(&[first.clone(), second.clone()])
+            .await
+            .unwrap();
+
+        assert_eq!(repo.delete(&first.id.to_string()).await.unwrap(), 1);
+        let remaining = repo.list(&TaskQuery::default()).await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, second.id);
+        assert_eq!(repo.delete(&first.id.to_string()).await.unwrap(), 0);
     }
 }

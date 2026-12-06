@@ -14,10 +14,12 @@ use crate::{
         crypto::Encryptor, official_login::OfficialLoginManager, qr_login::QrLoginManager,
         service::AccountService,
     },
+    auth::AuthService,
     config::{app_config::NetworkConfig, loader::ConfigManager, paths},
     core::SourceTestMatrix,
     download_engine::DownloadEngine,
     error::{AppError, Result},
+    library::{MusicIndex, PlaylistFiles},
     playback::{PlaybackCache, PlaybackService},
     playlists::PlaylistService,
     progress::ProgressHub,
@@ -29,8 +31,14 @@ use crate::{
     },
     scheduler::{CronEngine, SourceService, TaskExecutor},
     storage::{
-        account_repo::AccountRepo, db::Database, lx_source_repo::LxSourceRepo,
-        playlist_repo::PlaylistRepo, schedule_repo::ScheduleRepo, task_repo::TaskRepo,
+        account_repo::AccountRepo,
+        db::Database,
+        lx_source_repo::LxSourceRepo,
+        music_index_repo::MusicIndexRepo,
+        playlist_repo::PlaylistRepo,
+        schedule_repo::ScheduleRepo,
+        settings_repo::{SettingsRepo, KEY_MUSIC_INDEX_INITIALIZED},
+        task_repo::TaskRepo,
     },
 };
 
@@ -39,6 +47,7 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<ConfigManager>,
+    pub auth: Arc<AuthService>,
     pub db: Database,
     pub tasks: Arc<TaskRepo>,
     pub schedules: Arc<ScheduleRepo>,
@@ -46,6 +55,8 @@ pub struct AppState {
     pub accounts: Arc<AccountService>,
     pub providers: Arc<ProviderManager>,
     pub playlists: Arc<PlaylistService>,
+    pub music_index: Arc<MusicIndex>,
+    pub playlist_files: Arc<PlaylistFiles>,
     pub playback: PlaybackService,
     pub progress: ProgressHub,
     pub engine: Arc<DownloadEngine>,
@@ -80,6 +91,34 @@ impl AppState {
         let schedule_repo = Arc::new(ScheduleRepo::new(db.clone()));
         let source_repo = Arc::new(LxSourceRepo::new(db.clone()));
         let account_repo = AccountRepo::new(db.clone());
+        let settings_repo = SettingsRepo::new(db.clone());
+
+        let music_index = Arc::new(MusicIndex::new(MusicIndexRepo::new(db.clone())));
+        let indexed = music_index.load().await?;
+        tracing::info!(indexed, "已加载音乐索引");
+        if settings_repo
+            .get(KEY_MUSIC_INDEX_INITIALIZED)
+            .await?
+            .is_none()
+        {
+            // Upgrade path: existing users already have completed task rows but
+            // no catalog.  Seed once, then never again (so "clear" stays clear).
+            let completed = task_repo
+                .list(&crate::storage::task_repo::TaskQuery {
+                    status: Some("completed".to_string()),
+                    limit: 20_000,
+                    ..Default::default()
+                })
+                .await?;
+            match music_index.seed_from_tasks(&completed).await {
+                Ok(seeded) if seeded > 0 => {
+                    tracing::info!(seeded, "已从历史完成任务初始化音乐索引")
+                }
+                Ok(_) => {}
+                Err(error) => tracing::warn!(%error, "初始化历史音乐索引失败"),
+            }
+            settings_repo.set(KEY_MUSIC_INDEX_INITIALIZED, "1").await?;
+        }
 
         let transport: Arc<dyn HttpTransport> = Arc::new(ReqwestTransport::new(&snapshot.network)?);
         let encryptor = Encryptor::new(&snapshot.basic.encrypt_key)?;
@@ -123,6 +162,12 @@ impl AppState {
 
         let client = build_download_client(&snapshot.network)?;
         let playback_cache = PlaybackCache::new(resolved.data_dir.join("playback-cache"));
+        let playlist_repo = PlaylistRepo::new(db.clone());
+        let playlist_files = Arc::new(PlaylistFiles::new(
+            config.clone(),
+            playlist_repo.clone(),
+            music_index.clone(),
+        ));
         let engine = Arc::new(
             DownloadEngine::new(
                 config.clone(),
@@ -130,11 +175,12 @@ impl AppState {
                 providers.clone(),
                 client,
                 playback_cache.clone(),
+                music_index.clone(),
+                Some(playlist_files.clone()),
             )
             .await?,
         );
 
-        let playlist_repo = PlaylistRepo::new(db.clone());
         let playlists = Arc::new(PlaylistService::new(
             playlist_repo,
             providers.clone(),
@@ -160,8 +206,12 @@ impl AppState {
         ));
         let cron = Arc::new(CronEngine::new(schedule_repo.clone(), executor).await?);
 
+        playlist_files.spawn_worker();
+        playlist_files.notify_change();
+
         Ok(Self {
             config,
+            auth: Arc::new(AuthService::new()),
             db,
             tasks: task_repo,
             schedules: schedule_repo,
@@ -169,6 +219,8 @@ impl AppState {
             accounts,
             providers,
             playlists,
+            music_index,
+            playlist_files,
             playback,
             progress,
             engine,

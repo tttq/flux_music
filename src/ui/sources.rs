@@ -170,7 +170,7 @@ pub async fn page(cx: &Cx) -> Result<Html<String>> {
         r#"<div class="page-head">
   <div><span class="eyebrow"><span class="eyebrow-dot"></span>音源仓库</span><h1>音源管理</h1><p>普通播放优先走 LX 高音质源；只有登录账号具备 VIP 时才优先官方源。修改后自动热更新。</p></div>
   <div class="actions">
-    <form method="post" action="/sources/sync" class="inline-form" onsubmit="return confirm('从 pdone 仓库同步全部音源？该操作会访问 GitHub，可能需要几十秒。')"><button class="btn primary">同步 pdone 仓库</button></form>
+    <form method="post" action="/sources/sync" class="inline-form" onsubmit="return confirm('从 pdone 仓库同步全部音源？将按设置的并发数并行下载并健康检查，可明显缩短耗时。')"><button class="btn primary">同步 pdone 仓库</button></form>
   </div>
 </div>
 {flash}
@@ -424,7 +424,7 @@ pub async fn sync(cx: &Cx) -> Result<SeeOther> {
         background.refresh_lx_sources().await;
     });
     Ok(see_other(
-        "/sources?msg=同步已在后台开始，进度会显示在页面右上角",
+        "/sources?msg=同步已在后台并行开始，进度会显示在页面右上角",
     ))
 }
 

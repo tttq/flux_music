@@ -113,6 +113,32 @@ impl PlaybackCache {
         self.get_by_key(&cache_key(track))
     }
 
+    /// Waits for an in-flight cache fill for `track` to finish. This lets the
+    /// player defer prefetching the following tracks until the current track
+    /// has been persisted, so preloading does not compete with the song that
+    /// is already being played.
+    pub async fn wait_until_ready(
+        &self,
+        track: &Track,
+        min_quality: Quality,
+        timeout: Duration,
+    ) -> bool {
+        let key = cache_key(track);
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if self.ready(track, min_quality).is_some() {
+                return true;
+            }
+            if !self.in_flight.lock().contains(&key) {
+                return self.ready(track, min_quality).is_some();
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     /// Looks up a completed entry by its stable cache key. The key is a fixed
     /// 32-char digest, so callers can safely use it in a URL.
     pub fn get_by_key(&self, key: &str) -> Option<CachedAudio> {
@@ -370,5 +396,28 @@ mod tests {
         .unwrap();
         assert!(cache.ready(&track, Quality::High).is_some());
         assert!(cache.ready(&track, Quality::HiRes).is_none());
+    }
+
+    #[tokio::test]
+    async fn wait_until_ready_finishes_after_an_in_flight_fill() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = PlaybackCache::new(dir.path());
+        let track = Track::new("1", MusicPlatform::Netease, "晴天", "周杰伦");
+        let key = cache_key(&track);
+        cache.in_flight.lock().insert(key.clone());
+        let worker = cache.clone();
+        let worker_track = track.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            worker.put_for_test(&worker_track, Quality::High, "mp3", "wy", b"audio");
+            worker.in_flight.lock().remove(&key);
+        });
+
+        assert!(
+            cache
+                .wait_until_ready(&track, Quality::High, Duration::from_secs(2))
+                .await
+        );
+        assert!(cache.ready(&track, Quality::High).is_some());
     }
 }

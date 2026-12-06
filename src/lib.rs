@@ -4,10 +4,12 @@
 
 pub mod accounts;
 pub mod app;
+pub mod auth;
 pub mod config;
 pub mod core;
 pub mod download_engine;
 pub mod error;
+pub mod library;
 pub mod lx_runtime;
 pub mod playback;
 pub mod playlists;

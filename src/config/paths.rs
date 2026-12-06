@@ -24,6 +24,13 @@ const WINDOWS_RESERVED: &[&str] = &[
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
+fn is_windows_reserved(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    WINDOWS_RESERVED
+        .iter()
+        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
+}
+
 /// Expands `${ENV_VAR}` references and `~`, then resolves relative paths
 /// against `base_dir`.
 pub fn expand_path(raw: &str, base_dir: &Path) -> Result<PathBuf> {
@@ -85,10 +92,17 @@ pub fn resolve_paths(
     config: &AppConfig,
     config_dir: &Path,
 ) -> Result<crate::config::app_config::ResolvedPaths> {
+    let data_dir = expand_path(&config.paths.data_dir, config_dir)?;
+    let download_cache_dir = if config.paths.download_cache_dir.trim().is_empty() {
+        data_dir.join("download-cache")
+    } else {
+        expand_path(&config.paths.download_cache_dir, config_dir)?
+    };
     Ok(crate::config::app_config::ResolvedPaths {
         download_root: expand_path(&config.paths.download_root, config_dir)?,
         temp_dir: expand_path(&config.paths.temp_dir, config_dir)?,
-        data_dir: expand_path(&config.paths.data_dir, config_dir)?,
+        download_cache_dir,
+        data_dir,
         database_path: expand_path(&config.paths.database_path, config_dir)?,
         source_cache_dir: expand_path(&config.paths.source_cache_dir, config_dir)?,
         log_dir: expand_path(&config.paths.log_dir, config_dir)?,
@@ -315,13 +329,41 @@ pub fn sanitize_component(raw: &str) -> String {
     if out.is_empty() {
         out = "未命名".to_string();
     }
-    if WINDOWS_RESERVED
-        .iter()
-        .any(|name| out.eq_ignore_ascii_case(name))
-    {
+    if is_windows_reserved(&out) {
         out = format!("_{out}");
     }
     // Keep well below the 255-byte limit of common filesystems.
+    if out.chars().count() > 120 {
+        out = out.chars().take(120).collect();
+    }
+    out
+}
+
+/// Sanitizes a rendered file-name template as one path component.
+///
+/// The directory template owns subdirectories; a slash in a song title must
+/// never turn into a directory. When `sanitize` is false, characters that are
+/// legal on the target filesystem are preserved, but path separators and
+/// control characters are still neutralized for safety.
+pub fn sanitize_filename_component(raw: &str, sanitize: bool) -> String {
+    if sanitize {
+        return sanitize_component(raw);
+    }
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if matches!(ch, '/' | '\\' | '\0') || ch.is_control() {
+            out.push('_');
+        } else {
+            out.push(ch);
+        }
+    }
+    let mut out = out.trim().trim_end_matches(['.', ' ']).to_string();
+    if out.is_empty() {
+        out = "未命名".to_string();
+    }
+    if is_windows_reserved(&out) {
+        out = format!("_{out}");
+    }
     if out.chars().count() > 120 {
         out = out.chars().take(120).collect();
     }
@@ -363,8 +405,9 @@ pub fn preview_destination(
     vars: &TemplateVars,
     sanitize: bool,
 ) -> PathBuf {
-    let dir = render_template(directory_template, vars, sanitize);
-    let mut file = render_template(filename_template, vars, sanitize);
+    let dir = sanitize_relative_path(&render_template(directory_template, vars, false));
+    let mut file =
+        sanitize_filename_component(&render_template(filename_template, vars, false), sanitize);
     if !vars.ext.is_empty()
         && !file
             .to_ascii_lowercase()
@@ -407,7 +450,9 @@ mod tests {
     fn sanitizes_illegal_characters() {
         assert_eq!(sanitize_component("a/b:c*?"), "a_b_c__");
         assert_eq!(sanitize_component("CON"), "_CON");
+        assert_eq!(sanitize_component("CON.txt"), "_CON.txt");
         assert_eq!(sanitize_component("  ..  "), "未命名");
+        assert_eq!(sanitize_filename_component("NUL.flac", false), "_NUL.flac");
         assert_eq!(sanitize_component("正常名称"), "正常名称");
     }
 

@@ -9,8 +9,19 @@ timezone = "Asia/Shanghai"
 encrypt_key = "change-me-please-use-a-long-random-key"
 log_level = "info"
 
+[auth]
+# Web 登录账号。首次安装时 password 留空，打开网页会进入初始化页面；
+# 也可以在这里直接填写。密码至少 8 个字符（建议使用随机字符串）。
+# 修改后重启应用生效；在「系统设置」中修改会立即生效并要求重新登录。
+username = "admin"
+password = ""
+session_hours = 168
+
 [paths]
 download_root = "./downloads"
+# 单曲下载缓存：每个任务独立子目录，发布到音乐库成功后自动清理。
+download_cache_dir = "./download-cache"
+# 旧版临时目录字段，仅为兼容保留；新版本下载不再使用。
 temp_dir = "./downloads/.temp"
 data_dir = "."
 database_path = "./music.db"
@@ -19,8 +30,9 @@ log_dir = "./logs"
 
 [naming]
 # 可用变量：{playlist} {artist} {album} {title} {track} {year} {quality} {ext} {date} {source}
+# 文件名默认直接使用歌名；可改成 {artist} - {title} 等模板。
 directory_template = "{artist}/{album}"
-filename_template = "{track:02} - {title}"
+filename_template = "{title}"
 sanitize_filename = true
 
 [download]
@@ -51,6 +63,8 @@ mirrors = [
 test_timeout_secs = 15
 min_search_results = 5
 max_consecutive_failures = 3
+# 同时下载并健康检查的音源数量，1-8；默认 4。
+max_concurrent_syncs = 4
 
 [network]
 proxy = ""

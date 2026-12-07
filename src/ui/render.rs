@@ -365,14 +365,14 @@ const APP_SCRIPT: &str = r#"
     var form = document.getElementById('download-selected-form');
     if (!field || !form) return;
     field.value = indices.join(',');
-    form.submit();
+    if (window.fluxSubmit) window.fluxSubmit(form); else form.submit();
   };
   window.downloadSingleTrack = function (index) {
     var field = document.getElementById('selected-indices');
     var form = document.getElementById('download-selected-form');
     if (!field || !form) return;
     field.value = String(index);
-    form.submit();
+    if (window.fluxSubmit) window.fluxSubmit(form); else form.submit();
   };
   window.buildMatrixTargets = function () {
     var values = Array.prototype.map.call(
@@ -488,6 +488,176 @@ const APP_SCRIPT: &str = r#"
   } else {
     setTimeout(maybeOpenOnboarding, 0);
   }
+})();
+"#;
+
+// 全站点击反馈：表单提交 / HTMX 请求 / 点击触发的 fetch 都会给按钮加上
+// 转圈并阻止重复点击，同时用顶部进度条提示页面正在切换。
+const LOADING_SCRIPT: &str = r#"
+(function () {
+  if (window.__fluxLoading) return;
+  window.__fluxLoading = true;
+  var root = document.documentElement;
+
+  var bar = document.createElement('div');
+  bar.className = 'route-progress';
+  bar.setAttribute('aria-hidden', 'true');
+  function mountBar() {
+    if (bar.parentNode || !document.body) return;
+    document.body.appendChild(bar);
+  }
+  mountBar();
+  document.addEventListener('DOMContentLoaded', mountBar);
+
+  var routeTimer = null;
+  function routeStart() {
+    root.classList.add('pjax-loading');
+    clearTimeout(routeTimer);
+    routeTimer = setTimeout(routeEnd, 10000);
+  }
+  function routeEnd() {
+    clearTimeout(routeTimer);
+    root.classList.remove('pjax-loading');
+  }
+  window.addEventListener('pageshow', routeEnd);
+
+  var busy = new WeakMap();
+  function clearBusy(el) {
+    if (!el) return;
+    var record = busy.get(el);
+    if (record) {
+      clearTimeout(record.timer);
+      busy.delete(el);
+    }
+    if (el.classList) el.classList.remove('is-busy');
+    el.removeAttribute('aria-busy');
+    el.removeAttribute('aria-disabled');
+    if (el.tagName === 'BUTTON' && el.dataset.fluxPrevDisabled !== '1') el.disabled = false;
+    if (el.dataset) delete el.dataset.fluxPrevDisabled;
+  }
+  function markBusy(el, options) {
+    options = options || {};
+    if (!el || el.nodeType !== 1 || el.hasAttribute('data-no-busy')) return null;
+    var isButton = el.tagName === 'BUTTON';
+    if (!isButton && !(el.classList && el.classList.contains('btn'))) return null;
+    if (el.classList && el.classList.contains('is-busy')) return el;
+    if (el.classList) el.classList.add('is-busy');
+    el.setAttribute('aria-busy', 'true');
+    if (isButton && options.disable !== false) {
+      el.dataset.fluxPrevDisabled = el.disabled ? '1' : '0';
+      el.disabled = true;
+    }
+    var record = { since: Date.now(), timer: 0 };
+    record.timer = setTimeout(function () { clearBusy(el); }, options.timeout || 30000);
+    busy.set(el, record);
+    return el;
+  }
+  // 请求往往几十毫秒就返回，短暂延迟可以避免转圈只闪一下。
+  function release(el, minMillis) {
+    if (!el) return;
+    var record = busy.get(el);
+    var elapsed = record ? Date.now() - record.since : 100000;
+    var wait = Math.max(0, (minMillis || 0) - elapsed);
+    setTimeout(function () { clearBusy(el); }, wait);
+  }
+  window.fluxBusy = { mark: markBusy, clear: clearBusy, release: release, route: routeStart };
+
+  // 记录本次点击的按钮，供同步发起的 fetch 关联转圈状态。
+  var pendingClick = null;
+  document.addEventListener('click', function (event) {
+    var el = event.target.closest ? event.target.closest('button, .btn') : null;
+    if (el && el.closest && el.closest('#audio-player')) el = null;
+    pendingClick = el;
+    setTimeout(function () { pendingClick = null; }, 0);
+  }, true);
+
+  if (window.fetch) {
+    var nativeFetch = window.fetch;
+    window.fetch = function () {
+      var el = pendingClick;
+      pendingClick = null;
+      var marked = el ? markBusy(el, { timeout: 30000 }) : null;
+      var result = nativeFetch.apply(this, arguments);
+      if (marked) {
+        result.then(function () { release(marked, 320); },
+          function () { release(marked, 320); });
+      }
+      return result;
+    };
+  }
+
+  // 普通表单提交（整页跳转）：按钮立即进入加载态，并避免重复提交。
+  document.addEventListener('submit', function (event) {
+    if (event.defaultPrevented) return;
+    var form = event.target;
+    if (!form || form.tagName !== 'FORM') return;
+    if (form.hasAttribute('hx-post') || form.hasAttribute('hx-put') ||
+        form.hasAttribute('hx-delete') || form.hasAttribute('hx-patch')) return;
+    var target = (form.getAttribute('target') || '').toLowerCase();
+    if (target && target !== '_self') return;
+    if (form.dataset.fluxSubmitting === '1') {
+      event.preventDefault();
+      return;
+    }
+    form.dataset.fluxSubmitting = '1';
+    // 页面若因下载等原因没有跳转，允许稍后重新提交。
+    setTimeout(function () {
+      if (document.body.contains(form)) form.dataset.fluxSubmitting = '0';
+    }, 30000);
+    var button = event.submitter;
+    if (!button || button.type !== 'submit') {
+      button = form.querySelector('button[type=submit], input[type=submit]');
+    }
+    markBusy(button, { disable: false, timeout: 30000 });
+    routeStart();
+  }, false);
+
+  // 代码里直接 form.submit() 不会触发 submit 事件，改用这个入口。
+  window.fluxSubmit = function (form) {
+    if (!form) return;
+    var button = pendingClick || form.querySelector('button[type=submit]');
+    markBusy(button, { disable: false, timeout: 30000 });
+    routeStart();
+    form.submit();
+  };
+
+  // <select onchange="this.form.submit()"> 这类隐式提交也给顶部反馈。
+  document.addEventListener('change', function (event) {
+    var el = event.target;
+    var handler = el && el.getAttribute ? (el.getAttribute('onchange') || '') : '';
+    if (handler.indexOf('.submit(') !== -1) routeStart();
+  }, true);
+
+  // HTMX 请求：只对写操作加转圈，轮询用的 GET 保持静默。
+  var htmxBusy = new WeakMap();
+  document.addEventListener('htmx:beforeRequest', function (event) {
+    var detail = event.detail || {};
+    var elt = detail.elt;
+    if (!elt || !elt.tagName) return;
+    var verb = String((detail.requestConfig && detail.requestConfig.verb) || '').toLowerCase();
+    if (!verb) {
+      var owner = elt.closest ? (elt.closest('[hx-post],[hx-put],[hx-patch],[hx-delete],[hx-get]') || elt) : elt;
+      var attrs = ['hx-post', 'hx-put', 'hx-patch', 'hx-delete', 'hx-get'];
+      for (var i = 0; i < attrs.length; i++) {
+        if (owner.hasAttribute && owner.hasAttribute(attrs[i])) { verb = attrs[i].slice(3); break; }
+      }
+    }
+    if (!verb || verb === 'get') return;
+    var target = elt.tagName === 'FORM' ? (elt.querySelector('button[type=submit]') || elt) : elt;
+    var marked = markBusy(target, { disable: false, timeout: 60000 });
+    if (marked) htmxBusy.set(elt, marked);
+  });
+  function htmxDone(event) {
+    var elt = event.detail && event.detail.elt;
+    if (!elt) return;
+    var marked = htmxBusy.get(elt);
+    if (!marked) return;
+    htmxBusy.delete(elt);
+    release(marked, 280);
+  }
+  ['htmx:afterRequest', 'htmx:responseError', 'htmx:sendError', 'htmx:abort'].forEach(function (name) {
+    document.addEventListener(name, htmxDone);
+  });
 })();
 "#;
 
@@ -722,6 +892,7 @@ const PJAX_SCRIPT: &str = r#"
   window.__fluxPjax = true;
   var current = document.querySelector('.main .content');
   if (!current) return;
+  var navSeq = 0;
 
   function markNav(url) {
     var path = new URL(url, location.href).pathname;
@@ -751,6 +922,9 @@ const PJAX_SCRIPT: &str = r#"
   }
 
   async function navigate(url, push) {
+    navSeq += 1;
+    var seq = navSeq;
+    var startedAt = Date.now();
     document.documentElement.classList.add('pjax-loading');
     try {
       var response = await fetch(url, {
@@ -764,7 +938,11 @@ const PJAX_SCRIPT: &str = r#"
     } catch (error) {
       location.href = url;
     } finally {
-      document.documentElement.classList.remove('pjax-loading');
+      // 本地响应常常几十毫秒就返回，进度条至少停留一小会儿，避免只闪一下。
+      var wait = Math.max(0, 420 - (Date.now() - startedAt));
+      setTimeout(function () {
+        if (seq === navSeq) document.documentElement.classList.remove('pjax-loading');
+      }, wait);
     }
   }
 
@@ -1293,6 +1471,22 @@ svg { display:block; }
 }
 .icon-btn:hover { border-color:color-mix(in oklab, var(--brand) 32%, var(--line)); color:var(--brand); }
 .icon-btn svg { width:18px; height:18px; }
+.icon-btn.is-busy { position:relative; pointer-events:none; color:transparent !important; cursor:progress; }
+.icon-btn.is-busy > * { opacity:0; }
+.icon-btn.is-busy:disabled { opacity:1; }
+.icon-btn.is-busy::after {
+  content:"";
+  position:absolute;
+  left:50%;
+  top:50%;
+  width:14px;
+  height:14px;
+  margin:-8px 0 0 -8px;
+  border:2px solid color-mix(in oklab, var(--muted) 28%, transparent);
+  border-top-color:var(--text);
+  border-radius:50%;
+  animation:btn-spin .7s linear infinite;
+}
 .mobile-menu { display:none; }
 .sidebar .sidebar-close { display:none; }
 .theme-toggle .moon { display:none; }
@@ -1461,6 +1655,63 @@ textarea { min-height:120px; resize:vertical; border-radius:16px; }
 .btn.danger:hover { background:var(--bad-soft); color:var(--bad); }
 .btn.small { min-height:30px; padding:5px 10px; font-size:12px; }
 .btn:disabled { opacity:.5; cursor:not-allowed; transform:none; }
+.btn.is-busy, .btn.is-busy:hover { position:relative; pointer-events:none; cursor:progress; }
+.btn.is-busy:disabled { opacity:1; }
+.btn.is-busy { color:transparent !important; text-shadow:none; }
+.btn.is-busy > * { opacity:0; }
+.btn.is-busy::after {
+  content:"";
+  position:absolute;
+  left:50%;
+  top:50%;
+  width:14px;
+  height:14px;
+  margin:-8px 0 0 -8px;
+  border:2px solid color-mix(in oklab, var(--muted) 28%, transparent);
+  border-top-color:var(--text);
+  border-radius:50%;
+  animation:btn-spin .7s linear infinite;
+}
+.btn.primary.is-busy::after {
+  border-color:color-mix(in oklab, var(--brand-ink) 30%, transparent);
+  border-top-color:var(--brand-ink);
+}
+.btn.danger.is-busy::after {
+  border-color:color-mix(in oklab, var(--bad) 26%, transparent);
+  border-top-color:var(--bad);
+}
+@keyframes btn-spin { to { transform:rotate(360deg); } }
+
+/* 顶部路由进度条：PJAX 切页或表单提交时给出即时反馈 */
+.route-progress {
+  position:fixed;
+  inset:0 0 auto 0;
+  z-index:9999;
+  height:2px;
+  overflow:hidden;
+  pointer-events:none;
+  opacity:0;
+  transition:opacity 140ms ease;
+}
+.route-progress::before {
+  content:"";
+  position:absolute;
+  top:0;
+  bottom:0;
+  left:0;
+  width:38%;
+  border-radius:999px;
+  background:linear-gradient(90deg, transparent, var(--brand) 45%, var(--brand-strong));
+  transform:translateX(-100%);
+}
+html.pjax-loading .route-progress { opacity:1; }
+html.pjax-loading .route-progress::before { animation:route-slide 1.05s cubic-bezier(.45,.05,.35,1) infinite; }
+html.pjax-loading body { cursor:progress; }
+@keyframes route-slide {
+  0% { transform:translateX(-100%) scaleX(.55); }
+  60% { transform:translateX(130%) scaleX(1); }
+  100% { transform:translateX(320%) scaleX(.5); }
+}
 .actions { display:flex; flex-wrap:wrap; align-items:center; gap:9px; }
 .toolbar { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; margin-bottom:16px; }
 .toolbar form { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
@@ -2082,6 +2333,8 @@ body.auth-page {
 
 @media (prefers-reduced-motion:reduce) {
   *, *::before, *::after { scroll-behavior:auto !important; animation-duration:.01ms !important; transition-duration:.01ms !important; }
+  /* 加载动画承担“操作已收到”的反馈，降速而不是完全静止 */
+  .route-progress::before, .btn.is-busy::after, .icon-btn.is-busy::after { animation-duration:1.8s !important; }
 }
 "##;
 
@@ -2106,6 +2359,7 @@ pub fn auth_page(title: &str, body: &str) -> String {
   </div>
   <div class="auth-foot">Flux Music · 本地音乐工作台</div>
 </div>
+<script>{LOADING_SCRIPT}</script>
 </body>
 </html>"#,
         title = esc(title),
@@ -2284,6 +2538,7 @@ pub fn shell(
 </div>
 <script>{APP_SCRIPT}</script>
 <script>{PLAYER_SCRIPT}</script>
+<script>{LOADING_SCRIPT}</script>
 <script>{PJAX_SCRIPT}</script>
 <script>{PROGRESS_SCRIPT}</script>
 </body>

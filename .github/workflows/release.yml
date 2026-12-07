@@ -64,30 +64,35 @@ jobs:
             target: x86_64-pc-windows-msvc
             binary: flux_music.exe
             artifact: flux_music-windows-x86_64
+            raw_asset: flux_music-windows-x86_64.exe
             fnos_platform: ""
             cross: false
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             binary: flux_music
             artifact: flux_music-linux-x86_64
+            raw_asset: flux_music-linux-x86_64
             fnos_platform: x86
             cross: false
           - os: ubuntu-22.04
             target: aarch64-unknown-linux-gnu
             binary: flux_music
             artifact: flux_music-linux-aarch64
+            raw_asset: flux_music-linux-aarch64
             fnos_platform: arm
             cross: true
           - os: macos-15-intel
             target: x86_64-apple-darwin
             binary: flux_music
             artifact: flux_music-macos-x86_64
+            raw_asset: flux_music-macos-x86_64
             fnos_platform: ""
             cross: false
           - os: macos-15
             target: aarch64-apple-darwin
             binary: flux_music
             artifact: flux_music-macos-aarch64
+            raw_asset: flux_music-macos-aarch64
             fnos_platform: ""
             cross: false
     runs-on: ${{ matrix.os }}
@@ -154,6 +159,7 @@ jobs:
           )
           $stop | Set-Content -LiteralPath package/stop.bat -Encoding ascii
           New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.binary }}" "dist/${{ matrix.raw_asset }}"
           Compress-Archive -Path "package/*" -DestinationPath "dist/${{ matrix.artifact }}.zip" -Force
       - name: Package Unix tarball
         if: runner.os != 'Windows'
@@ -177,12 +183,15 @@ jobs:
           ./flux_music --config config.toml --background
           EOF
           chmod +x package/start.sh package/start-background.sh "package/${{ matrix.binary }}"
+          cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" "dist/${{ matrix.raw_asset }}"
           tar -C package -czf "dist/${{ matrix.artifact }}.tar.gz" .
       - name: Upload release package
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
-          path: dist/${{ matrix.artifact }}.*
+          # The portable archive and the raw executable used by the in-app
+          # updater are published side by side.
+          path: dist/
           if-no-files-found: error
       - name: Upload raw Linux binary for fnOS
         if: matrix.fnos_platform != ''

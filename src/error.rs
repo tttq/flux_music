@@ -93,6 +93,10 @@ impl AppError {
         Self::Integration(message.into())
     }
 
+    pub fn unsupported(message: impl Into<String>) -> Self {
+        Self::Unsupported(message.into())
+    }
+
     /// A short, user friendly description that is safe to show in the UI.
     pub fn user_message(&self) -> String {
         self.to_string()

@@ -24,6 +24,8 @@ pub struct AppConfig {
     pub download: DownloadConfig,
     pub source_repo: SourceRepoConfig,
     pub network: NetworkConfig,
+    /// GitHub Release based version checks and optional self update.
+    pub update: UpdateConfig,
     /// Optional integration with the fnOS Music server.  When enabled, Flux
     /// Music mirrors its local playlists through fnOS Music's own API instead
     /// of relying on the media server to scan `.m3u` files.
@@ -50,6 +52,7 @@ impl Default for AppConfig {
             download: DownloadConfig::default(),
             source_repo: SourceRepoConfig::default(),
             network: NetworkConfig::default(),
+            update: UpdateConfig::default(),
             fn_music: FnMusicConfig::default(),
         }
     }
@@ -262,6 +265,32 @@ impl Default for SourceRepoConfig {
             min_search_results: 5,
             max_consecutive_failures: 3,
             max_concurrent_syncs: 4,
+        }
+    }
+}
+
+/// GitHub Release based version checking and optional self update.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct UpdateConfig {
+    /// Poll the newest GitHub release in the background.
+    pub auto_check: bool,
+    /// Download, install and restart automatically once a newer release is
+    /// detected.  Only the `auto_check` poller acts on this flag.
+    pub auto_update: bool,
+    /// Hours between background checks, clamped to 1-168.
+    pub check_interval_hours: u64,
+    /// Repository publishing the installers, `owner/name`.
+    pub github_repo: String,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            auto_check: true,
+            auto_update: false,
+            check_interval_hours: 6,
+            github_repo: crate::update::DEFAULT_REPOSITORY.to_string(),
         }
     }
 }

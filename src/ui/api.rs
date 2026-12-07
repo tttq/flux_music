@@ -178,3 +178,22 @@ pub async fn providers_api(cx: &Cx) -> Result<Json<serde_json::Value>> {
         })).collect::<Vec<_>>(),
     })))
 }
+
+#[route(GET "/api/update")]
+pub async fn update_api(cx: &Cx) -> Result<Json<serde_json::Value>> {
+    let state = app(cx);
+    let status = state.updates.status();
+    Ok(Json(json!({
+        "current": status.current,
+        "latest": status.latest,
+        "stage": status.stage.key(),
+        "available": status.stage == crate::update::UpdateStage::Available,
+        "message": status.message,
+        "notes": status.notes,
+        "html_url": status.html_url,
+        "checked_at": status.checked_at,
+        "supported": status.supported,
+        "auto_check": state.config.snapshot().update.auto_check,
+        "auto_update": state.config.snapshot().update.auto_update,
+    })))
+}

@@ -40,6 +40,7 @@ use crate::{
         settings_repo::{SettingsRepo, KEY_MUSIC_INDEX_INITIALIZED},
         task_repo::TaskRepo,
     },
+    update::UpdateService,
 };
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -68,6 +69,8 @@ pub struct AppState {
     pub cron: Arc<CronEngine>,
     pub qr: Arc<QrLoginManager>,
     pub official_login: Arc<OfficialLoginManager>,
+    /// GitHub Release based version checks and self update.
+    pub updates: Arc<UpdateService>,
     pub started_at: Instant,
     pub started_local: DateTime<Local>,
 }
@@ -85,6 +88,10 @@ impl AppState {
         let snapshot = config.snapshot();
         let resolved = config.resolved_paths()?;
         paths::ensure_paths_ready(&resolved)?;
+        let updates = Arc::new(UpdateService::new(
+            config.clone(),
+            resolved.data_dir.clone(),
+        )?);
 
         let db = Database::connect(&resolved.database_path).await?;
         db.migrate().await?;
@@ -252,6 +259,7 @@ impl AppState {
             cron,
             qr,
             official_login,
+            updates,
             started_at: Instant::now(),
             started_local: Local::now(),
         })

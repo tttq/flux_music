@@ -143,6 +143,7 @@ session_hours = 168
 | `[source_repo]` | LX 音源仓库地址、自动更新、回滚、测试阈值与并行同步数 |
 | `[fn_music]` | 飞牛音乐地址、账号、自动同步间隔与证书选项 |
 | `[network]` | 代理、超时、请求间隔、User-Agent、重定向 |
+| `[update]` | 版本检查开关、自动更新、检查间隔与 GitHub 仓库 |
 
 完整示例见 `config.example.toml`。
 
@@ -176,11 +177,20 @@ docker compose -f deploy/docker/docker-compose.yml up -d --build
 - `.github/workflows/release.yml`：推送 `v*` tag 或手动运行后，构建 Windows x86_64、Linux x86_64/ARM64、macOS x86_64/ARM64 压缩包，并额外生成 fnOS x86 / ARM 两个原生 FPK，统一上传到 GitHub Release。
 
 ```bash
-git tag v1.0.17
-git push origin v1.0.17
+git tag v1.0.0
+git push origin v1.0.0
 ```
 
-Release 产物包括 `flux_music-windows-x86_64.zip`、`flux_music-linux-x86_64.tar.gz`、`flux_music-linux-aarch64.tar.gz`、`flux_music-macos-x86_64.tar.gz`、`flux_music-macos-aarch64.tar.gz`，以及 `flux_music-1.0.17-fnos-x86.fpk`、`flux_music-1.0.17-fnos-arm.fpk`。Windows 包内 `start.bat` 后台启动并打开浏览器，`start-foreground.bat` 前台查看日志，`stop.bat` 停止后台；Unix 包内 `start-background.sh` 后台启动。macOS 二进制未签名，首次运行可能需要执行 `xattr -dr com.apple.quarantine ./flux_music`。
+Release 产物包括 `flux_music-windows-x86_64.zip`、`flux_music-linux-x86_64.tar.gz`、`flux_music-linux-aarch64.tar.gz`、`flux_music-macos-x86_64.tar.gz`、`flux_music-macos-aarch64.tar.gz`，以及 `flux_music-1.0.0-fnos-x86.fpk`、`flux_music-1.0.0-fnos-arm.fpk`。同时每个平台会额外上传一个裸二进制（如 `flux_music-linux-x86_64`、`flux_music-windows-x86_64.exe`）与 `SHA256SUMS`，供应用内自动更新直接下载替换，无需解压。Windows 包内 `start.bat` 后台启动并打开浏览器，`start-foreground.bat` 前台查看日志，`stop.bat` 停止后台；Unix 包内 `start-background.sh` 后台启动。macOS 二进制未签名，首次运行可能需要执行 `xattr -dr com.apple.quarantine ./flux_music`。
+
+### 版本检查与自动更新
+
+版本号以 GitHub Release 的 tag 为准（`Cargo.toml` 的 `version` 必须与 tag 一致，流水线会校验）。运行中的实例会周期性请求 `releases/latest`，与本进程的编译版本比较：
+
+- 发现更高版本时，所有页面顶部会出现「发现新版本」提示，可直接下载安装。
+- 「系统设置 → 版本与更新」可以手动检查、立即更新，并配置自动检查与自动更新。
+- 开启 `[update] auto_update` 后，后台检查到新版本会直接下载裸二进制、与发布清单中的 `SHA256SUMS` 校验，替换当前可执行文件后自动重启，全程无需人工介入。
+- 飞牛 fnOS（FPK）、Docker 等由平台托管二进制的部署不会自更新，界面会提示下载新安装包或拉取新镜像。
 
 ### 飞牛 fnOS
 
@@ -203,5 +213,6 @@ src/
 ├── progress.rs     后台任务进度中心
 ├── scheduler/      Cron、执行器、音源服务
 ├── storage/        SQLite 仓储
+├── update/         GitHub Release 版本检查与自更新
 └── ui/             Topcoat SSR 页面与 API
 ```

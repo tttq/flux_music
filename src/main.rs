@@ -326,6 +326,7 @@ async fn run(cli: Cli) -> Result<()> {
     if let Err(error) = state.cron.reload().await {
         tracing::warn!(%error, "加载定时任务失败");
     }
+    state.updates.spawn_background();
 
     let router = music_dl::ui::router((*state).clone());
     let address = state.config.snapshot().basic.bind_address;

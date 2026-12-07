@@ -2113,6 +2113,33 @@ pub fn auth_page(title: &str, body: &str) -> String {
     )
 }
 
+/// Invitation to install a newer GitHub release, rendered above every page.
+pub fn update_banner(state: &AppState) -> String {
+    let status = state.updates.status();
+    if !status.has_update() {
+        return String::new();
+    }
+    let latest = status.latest.as_deref().unwrap_or("新版本");
+    let action = if status.stage == crate::update::UpdateStage::Available {
+        r#"<form method="post" action="/settings/update/install" style="margin:0"><button class="btn primary" type="submit">立即更新</button></form>"#.to_string()
+    } else {
+        format!(
+            r#"<span class="muted small">{}</span>"#,
+            esc(&status.message)
+        )
+    };
+    format!(
+        r#"<div class="alert success" style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:16px">
+  <span style="flex:1;min-width:200px"><strong>发现新版本 v{latest}</strong> <span class="muted small">当前 v{current}</span></span>
+  {action}
+  <a class="btn" href="/settings#update">更新设置</a>
+</div>"#,
+        latest = esc(latest),
+        current = esc(&status.current),
+        action = action
+    )
+}
+
 pub fn shell(
     state: &AppState,
     stats: &TaskStats,
@@ -2212,6 +2239,7 @@ pub fn shell(
       </div>
     </header>
     <main class="content">
+      {update_banner}
       {body}
     </main>
   </div>
@@ -2262,6 +2290,7 @@ pub fn shell(
 </html>"#,
         title = esc(title),
         version = crate::app::APP_VERSION,
+        update_banner = update_banner(state),
         completed = stats.completed,
         uptime = esc(&state.uptime_display()),
     )

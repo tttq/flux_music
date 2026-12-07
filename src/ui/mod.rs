@@ -97,6 +97,9 @@ pub fn router(state: AppState) -> Router {
         .route(settings::save_fn_music)
         .route(settings::test_fn_music)
         .route(settings::sync_fn_music)
+        .route(settings::save_update)
+        .route(settings::check_update)
+        .route(settings::install_update)
         .route(api::health_api)
         .route(api::progress_api)
         .route(api::stats_api)
@@ -104,6 +107,7 @@ pub fn router(state: AppState) -> Router {
         .route(api::cron_preview)
         .route(api::search_api)
         .route(api::providers_api)
+        .route(api::update_api)
         // CookieLayer 必须最后注册：同一路径下后注册的层在最外层，
         // 这样鉴权层返回重定向时也能写入/清除 Cookie。
         .layer(auth_layer)

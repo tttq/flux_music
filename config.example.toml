@@ -79,6 +79,14 @@ user_agents = [
 max_redirects = 8
 
 
+[update]
+# 版本以 GitHub Release 的 tag 为准。后台检查到更高版本时，页面会提示下载更新。
+# auto_update = true 时，检查到新版本会直接下载、校验并替换二进制后自动重启。
+auto_check = true
+auto_update = false
+check_interval_hours = 6
+github_repo = "tttq/flux_music"
+
 [fn_music]
 # 飞牛音乐歌单同步。飞牛不会自动扫描 .m3u，启用后通过其 /music/api/v1 创建并更新歌单。
 # 运行在飞牛系统时，host_url 留空会自动使用本机 http://127.0.0.1:5666。

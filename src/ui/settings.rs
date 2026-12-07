@@ -41,6 +41,83 @@ fn yes_no(name: &str, value: bool) -> String {
     )
 }
 
+/// Settings card for GitHub Release version checks and automatic updates.
+fn update_card(state: &AppState) -> String {
+    let cfg = state.config.snapshot().update;
+    let status = state.updates.status();
+    let latest = status.latest.clone().unwrap_or_else(|| "—".to_string());
+    let checked = status
+        .checked_at
+        .clone()
+        .map(|time| format!("上次检查：{time}"))
+        .unwrap_or_else(|| "尚未检查更新".to_string());
+    let hint = if status.supported {
+        "开启自动更新后，后台检查到更高版本会直接下载、校验并替换程序，随后自动重启（服务约中断 1 分钟）。"
+    } else {
+        "飞牛 fnOS、Docker 等由平台管理的部署不支持进程内自更新，请下载新安装包或拉取新镜像。"
+    };
+    let install_disabled = if status.can_install() {
+        ""
+    } else {
+        " disabled"
+    };
+    let release_link = status
+        .html_url
+        .as_deref()
+        .filter(|url| !url.is_empty())
+        .map(|url| {
+            format!(
+                r#"<a class="btn" href="{}" target="_blank" rel="noreferrer">打开发布页</a>"#,
+                render::attr(url)
+            )
+        })
+        .unwrap_or_default();
+    let notes = if status.notes.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<details style="margin-top:12px"><summary class="muted small">更新说明</summary><pre class="mono small" style="white-space:pre-wrap;margin:8px 0 0">{}</pre></details>"#,
+            render::esc(&status.notes)
+        )
+    };
+    format!(
+        r#"<div class="card section" id="update" style="margin-top:20px">
+  <h2>版本与更新</h2>
+  <p class="sub">版本号以 GitHub Release 的 tag 为准。当前 <span class="mono">v{current}</span>，最新 <span class="mono">v{latest}</span> · {checked}</p>
+  <p class="muted small" style="margin:6px 0 0"><span class="badge">{stage}</span> {message}</p>
+  {notes}
+  <form method="post" action="/settings/update/check" class="actions" style="margin-top:14px">
+    <button class="btn primary" type="submit">检查更新</button>
+    <button class="btn" type="submit" formaction="/settings/update/install" onclick="return confirm('将下载最新版本、替换程序并重启服务，正在运行的任务会中断。继续？')"{disabled}>立即下载并更新</button>
+    {release_link}
+  </form>
+  <form method="post" action="/settings/update" style="margin-top:16px">
+    <div class="form-grid">
+      <div><label class="field">自动检查更新</label>{auto_check}</div>
+      <div><label class="field">自动更新（后台安装）</label>{auto_update}</div>
+      <div><label class="field">检查间隔（小时）</label><input type="number" name="check_interval_hours" min="1" max="168" value="{interval}"></div>
+      <div><label class="field">GitHub 仓库</label><input type="text" name="github_repo" value="{repo}" placeholder="tttq/flux_music"></div>
+    </div>
+    <div class="actions" style="margin-top:14px"><button class="btn primary" type="submit">保存更新设置</button></div>
+    <p class="muted small" style="margin:10px 0 0">{hint}</p>
+  </form>
+</div>"#,
+        current = render::esc(&status.current),
+        latest = render::esc(&latest),
+        checked = render::esc(&checked),
+        stage = render::esc(status.stage.label()),
+        message = render::esc(&status.message),
+        notes = notes,
+        disabled = install_disabled,
+        release_link = release_link,
+        auto_check = yes_no("auto_check", cfg.auto_check),
+        auto_update = yes_no("auto_update", cfg.auto_update),
+        interval = cfg.check_interval_hours,
+        repo = render::attr(&cfg.github_repo),
+        hint = render::esc(hint),
+    )
+}
+
 #[route(GET "/settings")]
 pub async fn page(cx: &Cx) -> Result<Html<String>> {
     let state = app(cx);
@@ -151,6 +228,8 @@ pub async fn page(cx: &Cx) -> Result<Html<String>> {
   <span class="muted small">修改监听地址、数据库路径、日志级别或加密密钥后需要重启服务。</span>
 </div>
 </form>
+
+{update_card}
 
 <div class="card section" style="margin-top:20px">
   <h2>音乐索引与歌单文件</h2>
@@ -288,6 +367,7 @@ function fillSettingsPassword() {{
         fn_host_hint = render::esc(fn_host_hint),
         fn_username = render::attr(&cfg.fn_music.username),
         fn_interval = cfg.fn_music.sync_interval_minutes,
+        update_card = update_card(&state),
     );
 
     Ok(Html(render::shell(
@@ -698,4 +778,109 @@ pub async fn sync_fn_music(cx: &Cx, Form(form): Form<FnMusicForm>) -> Result<See
             crate::providers::encode_query(&error.user_message())
         ))),
     }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct UpdateForm {
+    pub auto_check: Option<String>,
+    pub auto_update: Option<String>,
+    pub check_interval_hours: Option<u64>,
+    pub github_repo: Option<String>,
+}
+
+/// Saves the `[update]` section.  Enabling automatic updates also triggers an
+/// immediate check so the user does not have to wait for the next poll.
+#[route(POST "/settings/update")]
+pub async fn save_update(cx: &Cx, Form(form): Form<UpdateForm>) -> Result<SeeOther> {
+    let state = app(cx);
+    let mut cfg = state.config.snapshot();
+    if let Some(value) = flag(&form.auto_check) {
+        cfg.update.auto_check = value;
+    }
+    if let Some(value) = flag(&form.auto_update) {
+        cfg.update.auto_update = value;
+    }
+    if let Some(value) = form.check_interval_hours {
+        cfg.update.check_interval_hours = value.clamp(1, 168);
+    }
+    if let Some(value) = form
+        .github_repo
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+    {
+        cfg.update.github_repo = value;
+    }
+    let auto_update = cfg.update.auto_update;
+    match state.config.replace(cfg) {
+        Ok(_) => {
+            if auto_update {
+                let updates = state.updates.clone();
+                tokio::spawn(async move {
+                    match updates.check().await {
+                        Ok(status) if status.can_install() => {
+                            if let Err(error) = updates.install().await {
+                                tracing::warn!(%error, "自动更新失败");
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(error) => tracing::warn!(%error, "检查更新失败"),
+                    }
+                });
+            }
+            Ok(see_other("/settings?msg=更新设置已保存#update"))
+        }
+        Err(error) => Ok(see_other(format!(
+            "/settings?err={}#update",
+            crate::providers::encode_query(&error.user_message())
+        ))),
+    }
+}
+
+#[route(POST "/settings/update/check")]
+pub async fn check_update(cx: &Cx) -> Result<SeeOther> {
+    let state = app(cx);
+    match state.updates.check().await {
+        Ok(status) => {
+            let message = format!("检查完成：{} · {}", status.stage.label(), status.message);
+            Ok(see_other(format!(
+                "/settings?msg={}#update",
+                crate::providers::encode_query(&message)
+            )))
+        }
+        Err(error) => Ok(see_other(format!(
+            "/settings?err={}#update",
+            crate::providers::encode_query(&error.user_message())
+        ))),
+    }
+}
+
+/// Downloads and installs the newest release in the background so the HTTP
+/// response is delivered before the process restarts.
+#[route(POST "/settings/update/install")]
+pub async fn install_update(cx: &Cx) -> Result<SeeOther> {
+    let state = app(cx);
+    if !state.updates.status().can_install() {
+        if let Err(error) = state.updates.check().await {
+            return Ok(see_other(format!(
+                "/settings?err={}#update",
+                crate::providers::encode_query(&error.user_message())
+            )));
+        }
+    }
+    let status = state.updates.status();
+    if !status.can_install() {
+        return Ok(see_other(format!(
+            "/settings?msg={}#update",
+            crate::providers::encode_query(&status.message)
+        )));
+    }
+    let updates = state.updates.clone();
+    tokio::spawn(async move {
+        if let Err(error) = updates.install().await {
+            tracing::warn!(%error, "手动更新失败");
+        }
+    });
+    Ok(see_other(
+        "/settings?msg=已开始后台下载新版本，完成后会自动重启服务#update",
+    ))
 }

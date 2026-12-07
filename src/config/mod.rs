@@ -8,6 +8,6 @@ pub mod source_repo;
 
 pub use app_config::{
     AppConfig, BasicConfig, DownloadConfig, NamingConfig, NetworkConfig, PathsConfig,
-    ResolvedPaths, SourceRepoConfig,
+    ResolvedPaths, SourceRepoConfig, UpdateConfig,
 };
 pub use loader::{CliOverrides, ConfigManager, LoadedConfig};

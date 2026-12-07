@@ -18,5 +18,6 @@ pub mod providers;
 pub mod scheduler;
 pub mod storage;
 pub mod ui;
+pub mod update;
 
 pub use error::{AppError, Result};

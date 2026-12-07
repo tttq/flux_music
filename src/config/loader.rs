@@ -345,6 +345,15 @@ pub fn validate(config: &AppConfig) -> Result<()> {
             "飞牛音乐自动同步间隔必须在 1 到 1440 分钟之间",
         ));
     }
+    if !(1..=168).contains(&config.update.check_interval_hours) {
+        return Err(AppError::config("版本检查间隔必须在 1 到 168 小时之间"));
+    }
+    let repository = config.update.github_repo.trim();
+    if repository.is_empty() || repository.split('/').count() != 2 {
+        return Err(AppError::config(
+            "更新仓库必须填写 GitHub 的 owner/name，例如 tttq/flux_music",
+        ));
+    }
     Ok(())
 }
 

@@ -244,6 +244,10 @@ pub struct SourceRepoConfig {
     pub max_consecutive_failures: u32,
     /// Number of sources downloaded and health-checked in parallel.
     pub max_concurrent_syncs: usize,
+    /// Optional GitHub token. Authenticated requests raise the anonymous
+    /// 60/hour rate limit to 5000/hour, which keeps repository sync usable on
+    /// shared networks. Only stored in the local `config.toml`.
+    pub github_token: String,
 }
 
 impl Default for SourceRepoConfig {
@@ -265,6 +269,7 @@ impl Default for SourceRepoConfig {
             min_search_results: 5,
             max_consecutive_failures: 3,
             max_concurrent_syncs: 4,
+            github_token: String::new(),
         }
     }
 }

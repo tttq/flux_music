@@ -21,7 +21,7 @@ use crate::{
     config::{
         app_config::AppConfig,
         loader::ConfigManager,
-        source_repo::{RepoSpec, ScriptMeta},
+        source_repo::{readme_source_ids, RepoSpec, ScriptMeta},
     },
     core::{
         HealthDimension, HealthReport, LxSource, LxSourceVersion, ManualTestReport, MusicPlatform,
@@ -157,21 +157,27 @@ impl SourceService {
         Ok(self.config.resolved_paths()?.source_cache_dir)
     }
 
-    fn github_headers() -> Headers {
+    /// Headers for GitHub's REST API. A configured token lifts the anonymous
+    /// 60/hour limit to 5000/hour, so the API stays usable on shared networks.
+    fn api_headers(&self) -> Headers {
         let mut headers = default_headers();
         headers.push((
             "Accept".to_string(),
             "application/vnd.github+json".to_string(),
         ));
+        let token = self.config.snapshot().source_repo.github_token;
+        let token = token.trim();
+        if !token.is_empty() {
+            headers.push(("Authorization".to_string(), format!("Bearer {token}")));
+        }
         headers
     }
 
     async fn fetch_api(&self, url: &str) -> Result<Value> {
-        // GitHub API is the primary source. Proxies are not used here: when the
-        // unauthenticated rate limit is exhausted they only add long timeouts.
-        // Callers fall back to the jsDelivr package listing instead.
+        // The anonymous API is rate limited per IP and often unreachable on
+        // shared/NAS networks, so it is only one of several discovery paths.
         self.transport
-            .get_json(url, &Self::github_headers())
+            .get_json(url, &self.api_headers())
             .await
             .map_err(|error| {
                 AppError::provider(format!("GitHub API 不可用：{}", error.user_message()))
@@ -202,11 +208,7 @@ impl SourceService {
         ];
         let mut last_error = None;
         for url in urls {
-            match self
-                .transport
-                .get_bytes(&url, &Self::github_headers())
-                .await
-            {
+            match self.transport.get_bytes(&url, &default_headers()).await {
                 Ok(bytes) => return Self::extract_archive(&bytes),
                 Err(error) => last_error = Some(error),
             }
@@ -269,7 +271,7 @@ impl SourceService {
         );
         let value = self
             .transport
-            .get_json(&url, &Self::github_headers())
+            .get_json(&url, &default_headers())
             .await
             .map_err(|error| {
                 AppError::provider(format!("jsDelivr 目录列表不可用：{}", error.user_message()))
@@ -292,6 +294,116 @@ impl SourceService {
         Ok(dirs)
     }
 
+    /// Reads the source list from the repository README.  The upstream project
+    /// documents every importable `latest.js` there, and raw/CDN/mirror
+    /// variants of the file are reachable far more often than the GitHub API,
+    /// codeload or jsDelivr's data API.
+    async fn fetch_readme_dirs(&self, spec: &RepoSpec, git_ref: &str) -> Result<Vec<String>> {
+        let raw = format!(
+            "https://raw.githubusercontent.com/{}/{}/{}/README.md",
+            spec.owner, spec.repo, git_ref
+        );
+        let readme = self.fetch_text(&raw).await?;
+        let ids = readme_source_ids(&readme, spec);
+        if ids.is_empty() {
+            return Err(AppError::provider("README 中没有找到 latest.js 音源路径"));
+        }
+        Ok(ids)
+    }
+
+    /// Resolves the source directories of the repository, trying every
+    /// independent discovery path before giving up.
+    ///
+    /// README → Contents API → repository archive → jsDelivr index.  The
+    /// archive is preferred over the jsDelivr index because it also carries the
+    /// script bodies, which saves one request per source.
+    async fn discover_source_ids(
+        &self,
+        spec: &RepoSpec,
+        config: &AppConfig,
+    ) -> Result<(Vec<String>, Option<BTreeMap<String, String>>)> {
+        let git_ref = &config.source_repo.git_ref;
+        let mut attempts: Vec<String> = Vec::new();
+
+        match self.fetch_readme_dirs(spec, git_ref).await {
+            Ok(ids) if !ids.is_empty() => {
+                tracing::info!(count = ids.len(), "已从 README 获取音源清单");
+                return Ok((ids, None));
+            }
+            Ok(_) => attempts.push("README 清单为空".to_string()),
+            Err(error) => {
+                tracing::warn!(%error, "README 音源清单不可用，改用 GitHub API");
+                attempts.push(error.user_message());
+            }
+        }
+
+        match self.fetch_api(&spec.contents_api("", git_ref)).await {
+            Ok(root) => {
+                let dirs: Vec<String> = root
+                    .as_array()
+                    .map(|entries| {
+                        entries
+                            .iter()
+                            .filter(|entry| {
+                                entry.get("type").and_then(Value::as_str) == Some("dir")
+                            })
+                            .filter_map(|entry| {
+                                entry
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .filter(|name| !name.starts_with('.'))
+                                    .map(ToString::to_string)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !dirs.is_empty() {
+                    tracing::info!(count = dirs.len(), "已获取仓库目录列表");
+                    return Ok((dirs, None));
+                }
+                attempts.push("GitHub API 目录为空".to_string());
+            }
+            Err(error) => {
+                tracing::warn!(%error, "GitHub API 目录列表失败，尝试下载仓库归档");
+                attempts.push(error.user_message());
+            }
+        }
+
+        match self.fetch_repo_archive(spec, git_ref).await {
+            Ok(scripts) => {
+                tracing::info!(count = scripts.len(), "已从仓库归档获取音源列表");
+                let ids = scripts.keys().cloned().collect();
+                return Ok((ids, Some(scripts)));
+            }
+            Err(error) => {
+                tracing::warn!(%error, "仓库归档不可用，改用 jsDelivr");
+                attempts.push(error.user_message());
+            }
+        }
+
+        match self.fetch_dirs_from_cdn(spec, git_ref).await {
+            Ok(dirs) if !dirs.is_empty() => {
+                tracing::info!(count = dirs.len(), "已通过 jsDelivr 获取仓库目录列表");
+                Ok((dirs, None))
+            }
+            Ok(_) => {
+                attempts.push("jsDelivr 目录为空".to_string());
+                Err(Self::discovery_error(attempts))
+            }
+            Err(error) => {
+                attempts.push(error.user_message());
+                Err(Self::discovery_error(attempts))
+            }
+        }
+    }
+
+    fn discovery_error(attempts: Vec<String>) -> AppError {
+        AppError::provider(format!(
+            "无法获取音源仓库目录（已尝试 README、GitHub API、仓库归档与 jsDelivr）：{}",
+            attempts.join("；")
+        ))
+    }
+
     fn jsdelivr(raw_url: &str) -> Option<String> {
         let rest = raw_url
             .trim()
@@ -309,6 +421,9 @@ impl SourceService {
         ))
     }
 
+    /// Downloads a repository file through jsDelivr, raw GitHub and the
+    /// accelerators recommended upstream, capped per attempt so a blocked host
+    /// cannot burn the full request timeout once per mirror.
     async fn fetch_text(&self, url: &str) -> Result<String> {
         let mut last_error = None;
         let mut candidates = Vec::new();
@@ -316,42 +431,42 @@ impl SourceService {
             candidates.push(cdn);
         }
         candidates.push(url.to_string());
-        for prefix in ["https://gh.llkk.cc/", "https://github.moeyy.xyz/"] {
+        for prefix in crate::config::source_repo::ACCELERATOR_PREFIXES {
             candidates.push(format!("{prefix}{url}"));
         }
         for candidate in candidates {
-            match self
-                .transport
-                .get_bytes(&candidate, &Self::github_headers())
-                .await
+            match tokio::time::timeout(
+                Duration::from_secs(12),
+                self.transport.get_bytes(&candidate, &default_headers()),
+            )
+            .await
             {
-                Ok(bytes) => {
-                    let text = String::from_utf8(bytes)
-                        .map_err(|error| AppError::provider(format!("脚本不是 UTF-8：{error}")))?;
-                    if !text.trim().is_empty() {
-                        return Ok(text);
+                Ok(Ok(bytes)) => match String::from_utf8(bytes) {
+                    Ok(text) if !text.trim().is_empty() => return Ok(text),
+                    Ok(_) => {}
+                    Err(error) => {
+                        last_error =
+                            Some(AppError::provider(format!("音源脚本不是 UTF-8：{error}")));
                     }
+                },
+                Ok(Err(error)) => last_error = Some(error),
+                Err(_) => {
+                    last_error = Some(AppError::provider(format!("请求超时：{candidate}")));
                 }
-                Err(error) => last_error = Some(error),
             }
         }
-        Err(last_error.unwrap_or_else(|| AppError::provider("无法下载音源脚本")))
+        Err(last_error.unwrap_or_else(|| AppError::provider("无法下载音源文件")))
     }
 
-    /// Direct CDN fetch without mirror retries. Used when GitHub's contents
-    /// API is unavailable; a 404 here should fail fast rather than spending
-    /// minutes on unreachable GitHub proxies.
-    async fn fetch_cdn_text(&self, url: &str) -> Result<String> {
-        let bytes = self
-            .transport
-            .get_bytes(url, &Self::github_headers())
-            .await?;
-        let text = String::from_utf8(bytes)
-            .map_err(|error| AppError::provider(format!("脚本不是 UTF-8：{error}")))?;
-        if text.trim().is_empty() {
-            return Err(AppError::provider("音源脚本为空"));
-        }
-        Ok(text)
+    /// Downloads `<id>/latest.js` through the mirror chain above.
+    async fn fetch_script(&self, spec: &RepoSpec, id: &str, git_ref: &str) -> Result<String> {
+        let raw = format!(
+            "https://raw.githubusercontent.com/{}/{}/{}/{}/latest.js",
+            spec.owner, spec.repo, git_ref, id
+        );
+        self.fetch_text(&raw).await.map_err(|error| {
+            AppError::provider(format!("无法下载 {id}/latest.js：{}", error.user_message()))
+        })
     }
 
     fn script_path(&self, id: &str, version: &str) -> Result<PathBuf> {
@@ -392,59 +507,8 @@ impl SourceService {
         let config = self.config.snapshot();
         let spec = RepoSpec::parse(&config.source_repo.repo_url)?;
         tracing::info!(repo = %spec.canonical_url(), "开始同步 LX 音源仓库");
-        let mut archive: Option<BTreeMap<String, String>> = None;
-        let dirs: Vec<String> = match self
-            .fetch_api(&spec.contents_api("", &config.source_repo.git_ref))
-            .await
-        {
-            Ok(root) => {
-                tracing::info!("已获取仓库目录列表");
-                root.as_array()
-                    .map(|entries| {
-                        entries
-                            .iter()
-                            .filter(|entry| {
-                                entry.get("type").and_then(Value::as_str) == Some("dir")
-                            })
-                            .filter_map(|entry| {
-                                entry
-                                    .get("name")
-                                    .and_then(Value::as_str)
-                                    .filter(|name| !name.starts_with('.'))
-                                    .map(ToString::to_string)
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            }
-            Err(error) => {
-                tracing::warn!(%error, "GitHub API 目录列表失败，尝试下载仓库归档");
-                match self
-                    .fetch_repo_archive(&spec, &config.source_repo.git_ref)
-                    .await
-                {
-                    Ok(scripts) => {
-                        tracing::info!(count = scripts.len(), "已从仓库归档获取音源列表");
-                        let dirs = scripts.keys().cloned().collect();
-                        archive = Some(scripts);
-                        dirs
-                    }
-                    Err(archive_error) => {
-                        tracing::warn!(%archive_error, "仓库归档不可用，改用 jsDelivr");
-                        let dirs = self
-                            .fetch_dirs_from_cdn(&spec, &config.source_repo.git_ref)
-                            .await?;
-                        if dirs.is_empty() {
-                            return Err(AppError::provider(
-                                "音源仓库为空或目录结构不符合预期（API、归档与 jsDelivr 均无结果）",
-                            ));
-                        }
-                        tracing::info!(count = dirs.len(), "已通过 jsDelivr 获取仓库目录列表");
-                        dirs
-                    }
-                }
-            }
-        };
+        progress(5, "读取音源清单");
+        let (dirs, archive) = self.discover_source_ids(&spec, &config).await?;
         if dirs.is_empty() {
             return Err(AppError::provider("音源仓库为空或目录结构不符合预期"));
         }
@@ -588,13 +652,10 @@ impl SourceService {
         } else if let Some(url) = script_url {
             self.fetch_text(&url).await?
         } else {
-            // jsDelivr is the only reliable path on many NAS networks where
-            // raw.githubusercontent.com is blocked. Do not fall through to
-            // proxies here: they can each spend the full request timeout.
-            let cdn = spec.jsdelivr_url(&config.source_repo.git_ref, &format!("{id}/latest.js"));
-            self.fetch_cdn_text(&cdn)
-                .await
-                .map_err(|error| AppError::provider(format!("无法下载 {id}/latest.js：{error}")))?
+            // No archive entry: try jsDelivr, raw GitHub and the accelerators
+            // in order so one blocked host does not take every source down.
+            self.fetch_script(spec, id, &config.source_repo.git_ref)
+                .await?
         };
 
         if config.source_repo.max_consecutive_failures > 0 {

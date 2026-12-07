@@ -107,6 +107,8 @@ CSV 至少需要歌名、歌手列；`歌曲ID` 可选，但没有 ID 或无法�
 
 音源仓库同步会并行下载并健康检查多个音源，默认 4 路，可在「系统设置 → 音源仓库 → 音源并行同步数」调整为 1–8。进度会显示“已开始/已完成”数量，单个音源失败不会阻塞其他音源。
 
+音源目录的获取顺序为：**仓库 README 的在线导入清单 → GitHub Contents API → 仓库归档 → jsDelivr 索引**。README 里已经列出每个音源的 `latest.js` 路径，因此即使 GitHub API 被限流、`codeload.github.com` 或 `data.jsdelivr.com` 被网络屏蔽也能同步。脚本本身会依次尝试 jsDelivr、`raw.githubusercontent.com` 以及 `gh-proxy.org` / `gh.llkk.cc` / `github.moeyy.xyz` / `ghproxy.net` 加速镜像。国内网络建议在「系统设置 → 音源仓库」填写一个只读 GitHub Token：匿名接口限流 60 次/小时，认证后为 5000 次/小时。
+
 ## 定时任务
 
 支持 5 位或 6 位 Cron。每日推荐选择“两个平台各建一条”时会创建：
@@ -140,7 +142,7 @@ session_hours = 168
 | `[paths]` | 下载根目录、单曲下载缓存目录、数据目录、数据库、音源缓存、日志 |
 | `[naming]` | 目录/文件名模板；文件名默认使用 `{title}`（歌名） |
 | `[download]` | 并发、限速、默认音质、重试、校验、归档清理 |
-| `[source_repo]` | LX 音源仓库地址、自动更新、回滚、测试阈值与并行同步数 |
+| `[source_repo]` | LX 音源仓库地址、自动更新、回滚、测试阈值、并行同步数与可选 GitHub Token |
 | `[fn_music]` | 飞牛音乐地址、账号、自动同步间隔与证书选项 |
 | `[network]` | 代理、超时、请求间隔、User-Agent、重定向 |
 | `[update]` | 版本检查开关、自动更新、检查间隔与 GitHub 仓库 |
@@ -177,11 +179,11 @@ docker compose -f deploy/docker/docker-compose.yml up -d --build
 - `.github/workflows/release.yml`：推送 `v*` tag 或手动运行后，构建 Windows x86_64、Linux x86_64/ARM64、macOS x86_64/ARM64 压缩包，并额外生成 fnOS x86 / ARM 两个原生 FPK，统一上传到 GitHub Release。
 
 ```bash
-git tag v1.0.0
-git push origin v1.0.0
+git tag v1.0.1
+git push origin v1.0.1
 ```
 
-Release 产物包括 `flux_music-windows-x86_64.zip`、`flux_music-linux-x86_64.tar.gz`、`flux_music-linux-aarch64.tar.gz`、`flux_music-macos-x86_64.tar.gz`、`flux_music-macos-aarch64.tar.gz`，以及 `flux_music-1.0.0-fnos-x86.fpk`、`flux_music-1.0.0-fnos-arm.fpk`。同时每个平台会额外上传一个裸二进制（如 `flux_music-linux-x86_64`、`flux_music-windows-x86_64.exe`）与 `SHA256SUMS`，供应用内自动更新直接下载替换，无需解压。Windows 包内 `start.bat` 后台启动并打开浏览器，`start-foreground.bat` 前台查看日志，`stop.bat` 停止后台；Unix 包内 `start-background.sh` 后台启动。macOS 二进制未签名，首次运行可能需要执行 `xattr -dr com.apple.quarantine ./flux_music`。
+Release 产物包括 `flux_music-windows-x86_64.zip`、`flux_music-linux-x86_64.tar.gz`、`flux_music-linux-aarch64.tar.gz`、`flux_music-macos-x86_64.tar.gz`、`flux_music-macos-aarch64.tar.gz`，以及 `flux_music-1.0.1-fnos-x86.fpk`、`flux_music-1.0.1-fnos-arm.fpk`。同时每个平台会额外上传一个裸二进制（如 `flux_music-linux-x86_64`、`flux_music-windows-x86_64.exe`）与 `SHA256SUMS`，供应用内自动更新直接下载替换，无需解压。Windows 包内 `start.bat` 后台启动并打开浏览器，`start-foreground.bat` 前台查看日志，`stop.bat` 停止后台；Unix 包内 `start-background.sh` 后台启动。macOS 二进制未签名，首次运行可能需要执行 `xattr -dr com.apple.quarantine ./flux_music`。
 
 ### 版本检查与自动更新
 

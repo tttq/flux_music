@@ -66,6 +66,9 @@ min_search_results = 5
 max_consecutive_failures = 3
 # 同时下载并健康检查的音源数量，1-8；默认 4。
 max_concurrent_syncs = 4
+# 可选 GitHub Token：匿名请求限流 60 次/小时，配置后为 5000 次/小时。
+# 同步会优先读取仓库 README 的音源清单，并通过 jsDelivr / GitHub 加速镜像下载脚本。
+github_token = ""
 
 [network]
 proxy = ""

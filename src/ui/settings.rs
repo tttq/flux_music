@@ -201,6 +201,7 @@ pub async fn page(cx: &Cx) -> Result<Html<String>> {
     <h2>音源仓库与健康测试</h2><p class="sub">pdone/lx-music-source 同步策略。</p>
     <div class="form-grid">
       <div class="full"><label class="field">仓库地址</label><input type="text" name="repo_url" value="{repo_url}"></div>
+      <div class="full"><label class="field">GitHub Token（可选）</label><input type="password" name="github_token" value="" autocomplete="off" placeholder="留空保持不变；匿名请求限流 60 次/小时"><div class="muted small" style="margin-top:4px">配置后目录与版本请求走认证接口（5000 次/小时），只保存在本机 config.toml；同步会优先读取仓库 README 的音源清单，无需靠 API。</div></div>
       <div><label class="field">更新 Cron</label><input type="text" name="update_cron" value="{update_cron}"></div>
       <div><label class="field">保留历史版本</label><input type="number" name="keep_versions" min="1" max="50" value="{keep_versions}"></div>
       <div><label class="field">测试超时（秒）</label><input type="number" name="test_timeout_secs" min="5" max="120" value="{test_timeout_secs}"></div>
@@ -406,6 +407,7 @@ pub struct SettingsForm {
     pub source_cache_dir: Option<String>,
     pub log_dir: Option<String>,
     pub repo_url: Option<String>,
+    pub github_token: Option<String>,
     pub update_cron: Option<String>,
     pub keep_versions: Option<u32>,
     pub test_timeout_secs: Option<u64>,
@@ -512,6 +514,9 @@ pub async fn save(cx: &Cx, Form(form): Form<SettingsForm>) -> Result<SeeOther> {
     }
     if let Some(value) = form.repo_url.filter(|value| !value.trim().is_empty()) {
         cfg.source_repo.repo_url = value.trim().to_string();
+    }
+    if let Some(value) = form.github_token.filter(|value| !value.trim().is_empty()) {
+        cfg.source_repo.github_token = value.trim().to_string();
     }
     if let Some(value) = form.update_cron.filter(|value| !value.trim().is_empty()) {
         if crate::scheduler::cron_utils::validate_cron(&value).is_err() {

@@ -92,6 +92,16 @@ impl RepoSpec {
     }
 }
 
+/// Accelerator prefixes tried after the configured mirrors when a file has to
+/// be fetched.  These are the endpoints the upstream repository recommends in
+/// its README for networks where GitHub is hard to reach.
+pub const ACCELERATOR_PREFIXES: [&str; 4] = [
+    "https://gh-proxy.org/",
+    "https://gh.llkk.cc/",
+    "https://github.moeyy.xyz/",
+    "https://ghproxy.net/",
+];
+
 /// All configured mirrors plus the canonical URL, de-duplicated in order.
 pub fn mirror_candidates(config: &SourceRepoConfig) -> Vec<String> {
     let mut urls = Vec::new();
@@ -114,6 +124,51 @@ pub fn raw_candidates(config: &SourceRepoConfig, path: &str) -> Result<Vec<Strin
         .into_iter()
         .map(|mirror| spec.raw_url(&mirror, &config.git_ref, path))
         .collect())
+}
+
+/// Extracts source ids from a repository README.
+///
+/// `pdone/lx-music-source` lists every source as a `.../<id>/latest.js` link,
+/// both on `raw.githubusercontent.com` and through accelerators.  Reading that
+/// list avoids the GitHub Contents API, which is rate limited on most shared
+/// and home networks, and works through the jsDelivr CDN that is reachable in
+/// mainland China.
+pub fn readme_source_ids(readme: &str, spec: &RepoSpec) -> Vec<String> {
+    let raw_needle = format!("/{}/{}/", spec.owner, spec.repo);
+    let cdn_needle = format!("gh/{}/{}@", spec.owner, spec.repo);
+    let mut ids: Vec<String> = Vec::new();
+    for token in readme.split_whitespace() {
+        let token = token.trim_matches(|character: char| {
+            matches!(
+                character,
+                '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';'
+            )
+        });
+        if !token.ends_with("/latest.js") {
+            continue;
+        }
+        if !token.contains(&raw_needle) && !token.contains(&cdn_needle) {
+            continue;
+        }
+        let Some(id) = token.trim_end_matches("/latest.js").rsplit('/').next() else {
+            continue;
+        };
+        if id.is_empty()
+            || id.starts_with('.')
+            || !id.chars().all(|character| {
+                character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')
+            })
+        {
+            continue;
+        }
+        // `archive/<id>/latest.js` keeps retired sources; they are not part of
+        // the online import list.
+        if id.eq_ignore_ascii_case("archive") || ids.iter().any(|existing| existing == id) {
+            continue;
+        }
+        ids.push(id.to_string());
+    }
+    ids
 }
 
 /// Extracts `@name`, `@version` and `@author` style JSDoc metadata from a
@@ -200,6 +255,22 @@ mod tests {
         assert_eq!(
             spec.contents_api("", "main"),
             "https://api.github.com/repos/pdone/lx-music-source/contents?ref=main"
+        );
+    }
+
+    #[test]
+    fn parses_readme_source_list() {
+        let spec = RepoSpec::parse("https://github.com/pdone/lx-music-source").unwrap();
+        let readme = "\
+https://raw.githubusercontent.com/pdone/lx-music-source/main/changqing/latest.js
+https://gh-proxy.org/raw.githubusercontent.com/pdone/lx-music-source/main/fish/latest.js
+https://cdn.jsdelivr.net/gh/pdone/lx-music-source@main/xinghai/latest.js
+https://raw.githubusercontent.com/other/repo/main/nope/latest.js
+https://raw.githubusercontent.com/pdone/lx-music-source/main/archive/latest.js
+";
+        assert_eq!(
+            readme_source_ids(readme, &spec),
+            vec!["changqing", "fish", "xinghai"]
         );
     }
 

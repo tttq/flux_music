@@ -30,6 +30,29 @@ pub struct AccountCookie {
     pub label: String,
 }
 
+/// 单个 LX 脚本的连续失败状态。批量下载时，一个已失效的脚本如果每次都
+/// 陪着走到 6 秒超时，会让每首歌多等好几秒；冷却后直接跳过它。
+#[derive(Debug, Default)]
+struct SourceHealth {
+    failures: u32,
+    cooldown_until: Option<Instant>,
+}
+
+/// 单次取链的超时预算。脚本沙箱每次调用都会重新执行整个脚本，失效脚本
+/// 只能靠超时兜底，预算必须明显小于一首歌的合理等待时间。
+const LX_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+/// 整个 track 的 LX 解析预算，超时后交给官方接口，避免为了一个失效脚本
+/// 把一首歌卡上几分钟。
+const LX_RESOLVE_BUDGET: Duration = Duration::from_secs(20);
+const LX_PLAYBACK_BUDGET: Duration = Duration::from_secs(25);
+/// 直接按平台 id 取链的阶段上限，剩下的预算留给搜索兜底。
+const LX_DIRECT_PHASE: Duration = Duration::from_secs(10);
+const LX_SEARCH_TIMEOUT: Duration = Duration::from_secs(8);
+/// 搜索兜底时最多再试几个候选，候选之间的 ID 往往高度重复。
+const LX_MAX_FALLBACK_CANDIDATES: usize = 3;
+const LX_SOURCE_FAILURE_LIMIT: u32 = 2;
+const LX_SOURCE_COOLDOWN: Duration = Duration::from_secs(300);
+
 /// Supplies decrypted cookies and records successful usage.
 #[async_trait]
 pub trait CookieStore: Send + Sync {
@@ -48,6 +71,8 @@ pub struct ProviderManager {
     cookies: Option<Arc<dyn CookieStore>>,
     min_interval: Duration,
     last_request: Mutex<Option<Instant>>,
+    /// LX 脚本近期连续超时/报错的冷却状态，按脚本 id 记录。
+    source_health: Mutex<HashMap<String, SourceHealth>>,
     /// When true a failed target quality may fall back exactly one step.
     allow_downgrade: bool,
     /// Probe a resolved URL with a tiny range request before returning it.
@@ -81,6 +106,7 @@ impl ProviderManager {
             cookies,
             min_interval,
             last_request: Mutex::new(None),
+            source_health: Mutex::new(HashMap::new()),
             allow_downgrade: true,
             probe_streams: false,
         }
@@ -99,11 +125,54 @@ impl ProviderManager {
     }
 
     pub fn set_lx_sources(&self, sources: Vec<Arc<LxMusicSource>>) {
+        // 脚本热更新后旧的失败记录不再可靠，重新给每个脚本一次机会。
+        self.source_health.lock().clear();
         *self.lx_sources.write() = sources;
     }
 
     pub fn lx_sources(&self) -> Vec<Arc<LxMusicSource>> {
         self.lx_sources.read().clone()
+    }
+
+    /// 一个脚本连续失败后进入冷却，冷却期内不再参与取链和搜索。
+    fn source_ready(&self, id: &str) -> bool {
+        let now = Instant::now();
+        let mut health = self.source_health.lock();
+        if let Some(state) = health.get(id) {
+            if let Some(until) = state.cooldown_until {
+                if until > now {
+                    return false;
+                }
+                // 冷却结束，重新计数。
+                health.remove(id);
+            }
+        }
+        true
+    }
+
+    fn note_source_result(&self, id: &str, ok: bool) {
+        let mut health = self.source_health.lock();
+        if ok {
+            health.remove(id);
+            return;
+        }
+        let state = health.entry(id.to_string()).or_default();
+        state.failures = state.failures.saturating_add(1);
+        if state.failures >= LX_SOURCE_FAILURE_LIMIT {
+            state.cooldown_until = Some(Instant::now() + LX_SOURCE_COOLDOWN);
+        }
+    }
+
+    /// 只有“超时”才算脚本不健康：脚本明确返回“没有这首歌”属于正常结果，
+    /// 不能因此把它冷却，否则一个冷门歌单就能把可用音源全关掉。
+    fn note_source_error(&self, id: &str, error: &AppError) {
+        self.note_source_result(id, !error.user_message().contains("超时"));
+    }
+
+    fn has_ready_lx_source(&self) -> bool {
+        self.lx_sources()
+            .iter()
+            .any(|source| source.supports_music_url() && self.source_ready(&source.id))
     }
 
     pub fn official_provider(&self, platform: MusicPlatform) -> Option<Arc<dyn MusicProvider>> {
@@ -266,7 +335,7 @@ impl ProviderManager {
         }
         let mut errors = Vec::new();
         for source in sources {
-            if !source.supports_search() {
+            if !source.supports_search() || !self.source_ready(&source.id) {
                 continue;
             }
             match source.search(keyword, page, limit).await {
@@ -289,23 +358,36 @@ impl ProviderManager {
         let keyword = keyword.to_string();
         let mut searches = Vec::new();
         for source in sources {
-            if !source.supports_search() {
+            if !source.supports_search() || !self.source_ready(&source.id) {
                 continue;
             }
             let keyword = keyword.clone();
             searches.push(async move {
+                let id = source.id.clone();
                 let name = source.name.clone();
-                let result = source.search(&keyword, page, limit).await;
-                (name, result)
+                let result = match tokio::time::timeout(
+                    LX_SEARCH_TIMEOUT,
+                    source.search(&keyword, page, limit),
+                )
+                .await
+                {
+                    Ok(result) => result,
+                    Err(_) => Err(AppError::provider("搜索超时")),
+                };
+                (id, name, result)
             });
         }
         let mut tracks = Vec::new();
         // Sources are independent sandboxes; searching them concurrently cuts
         // the per-song lookup from N × timeout to roughly one timeout.
-        for (name, result) in futures_util::future::join_all(searches).await {
+        for (id, name, result) in futures_util::future::join_all(searches).await {
             match result {
-                Ok(mut found) => tracks.append(&mut found),
+                Ok(mut found) => {
+                    self.note_source_result(&id, true);
+                    tracks.append(&mut found);
+                }
                 Err(error) => {
+                    self.note_source_error(&id, &error);
                     tracing::debug!(source = %name, %error, "LX 搜索候选失败");
                 }
             }
@@ -383,10 +465,11 @@ impl ProviderManager {
         track: Track,
         candidate: Quality,
         label: String,
-    ) -> BoxFuture<'static, (String, Result<StreamInfo>)> {
+    ) -> BoxFuture<'static, (String, String, Result<StreamInfo>)> {
         Box::pin(async move {
+            let id = source.id.clone();
             let result = match tokio::time::timeout(
-                Duration::from_secs(8),
+                LX_PROBE_TIMEOUT,
                 source.get_music_url(&track, candidate),
             )
             .await
@@ -394,7 +477,7 @@ impl ProviderManager {
                 Ok(result) => result,
                 Err(_) => Err(AppError::provider("取链超时")),
             };
-            (label, result)
+            (id, label, result)
         })
     }
 
@@ -404,10 +487,17 @@ impl ProviderManager {
         quality: Quality,
         allow_deep_fallback: bool,
         excluded_sources: &HashSet<String>,
+        deadline: Option<Instant>,
     ) -> Result<StreamInfo> {
-        let sources = self.lx_sources_for(track, excluded_sources);
+        let sources: Vec<Arc<LxMusicSource>> = self
+            .lx_sources_for(track, excluded_sources)
+            .into_iter()
+            .filter(|source| self.source_ready(&source.id))
+            .collect();
         if sources.is_empty() {
-            return Err(AppError::provider("没有可用的 LX 音源"));
+            return Err(AppError::provider(
+                "LX 音源暂不可用（连续超时，已临时跳过）",
+            ));
         }
         let mut errors = Vec::new();
         // Try every source at the highest requested quality first. Only when
@@ -415,12 +505,16 @@ impl ProviderManager {
         // lower bitrate from the first source while another source has FLAC.
         //
         // Sources are independent sandboxes, so probing a small window of
-        // them concurrently turns a worst case of N × 8s into a few
+        // them concurrently turns a worst case of N × timeout into a few
         // timeouts. The first source that returns the requested quality wins
         // immediately; if it fails, the next source starts without waiting
         // for the rest of the window.
         const MAX_PARALLEL_SOURCE_PROBES: usize = 6;
         for candidate in quality_chain_mode(quality, self.allow_downgrade, allow_deep_fallback) {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                errors.push("解析超时".to_string());
+                break;
+            }
             let mut eligible = sources
                 .iter()
                 .filter(|source| {
@@ -428,25 +522,52 @@ impl ProviderManager {
                         || source.supported_qualities.contains(&candidate)
                 })
                 .cloned();
-            let mut pending: FuturesUnordered<BoxFuture<'static, (String, Result<StreamInfo>)>> =
-                FuturesUnordered::new();
+            let mut pending: FuturesUnordered<
+                BoxFuture<'static, (String, String, Result<StreamInfo>)>,
+            > = FuturesUnordered::new();
             for source in eligible.by_ref().take(MAX_PARALLEL_SOURCE_PROBES) {
                 let label = format!("{} {}", source.source_key, candidate.label());
                 pending.push(Self::lx_probe(source, track.clone(), candidate, label));
             }
 
-            while let Some((label, result)) = pending.next().await {
+            loop {
+                let next = match deadline {
+                    Some(deadline) => {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        match tokio::time::timeout(remaining, pending.next()).await {
+                            Ok(next) => next,
+                            Err(_) => {
+                                errors.push(format!("{}：解析超时", candidate.label()));
+                                return Err(AppError::provider(format!(
+                                    "LX 音源解析超时：{}",
+                                    errors.join("；")
+                                )));
+                            }
+                        }
+                    }
+                    None => pending.next().await,
+                };
+                let Some((id, label, result)) = next else {
+                    break;
+                };
                 match result {
                     Ok(stream) => match Self::resolved_stream(stream, candidate) {
                         Some(stream) => {
                             if !self.probe_streams || self.probe_stream(&stream).await {
+                                self.note_source_result(&id, true);
                                 return Ok(stream);
                             }
+                            // 脚本能出链，只是这个地址访问不了，不算脚本失效。
                             errors.push(format!("{label}：地址不可访问"));
                         }
-                        None => errors.push(format!("{label}：实际音质低于目标")),
+                        None => {
+                            // 脚本能出链，只是没有目标音质，说明脚本本身健康。
+                            self.note_source_result(&id, true);
+                            errors.push(format!("{label}：实际音质低于目标"));
+                        }
                     },
                     Err(error) => {
+                        self.note_source_error(&id, &error);
                         errors.push(format!("{label}：{}", error.user_message()));
                     }
                 }
@@ -468,22 +589,51 @@ impl ProviderManager {
         quality: Quality,
         allow_deep_fallback: bool,
         excluded_sources: &HashSet<String>,
+        budget: Duration,
     ) -> Result<StreamInfo> {
-        // Most LX scripts only implement `musicUrl`; the original platform
-        // payload is enough for them to resolve the URL without searching.
+        let deadline = Instant::now() + budget;
+        // 直接按平台 id 取链通常一步到位；给它一个独立的时间片，避免搜索
+        // 兜底完全没有机会执行。
+        let direct_deadline = deadline.min(Instant::now() + LX_DIRECT_PHASE);
         if let Ok(stream) = self
-            .resolve_lx_track(track, quality, allow_deep_fallback, excluded_sources)
+            .resolve_lx_track(
+                track,
+                quality,
+                allow_deep_fallback,
+                excluded_sources,
+                Some(direct_deadline),
+            )
             .await
         {
             return Ok(stream);
         }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(AppError::provider("LX 音源解析超时"));
+        }
+
         let keyword = format!("{} {}", track.title, track.artist);
-        let mut candidates = self.search_lx_candidates(&keyword, 1, 10).await;
+        let mut candidates =
+            match tokio::time::timeout(remaining, self.search_lx_candidates(&keyword, 1, 10)).await
+            {
+                Ok(candidates) => candidates,
+                Err(_) => return Err(AppError::provider("LX 音源搜索超时")),
+            };
         // Some LX search implementations reject the combined "title artist"
         // shape; retry with the title alone only when the first lookup found
         // nothing, so a normal exact search is not duplicated.
         if candidates.is_empty() && !track.title.trim().is_empty() {
-            candidates = self.search_lx_candidates(track.title.trim(), 1, 10).await;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if !remaining.is_zero() {
+                if let Ok(found) = tokio::time::timeout(
+                    remaining,
+                    self.search_lx_candidates(track.title.trim(), 1, 10),
+                )
+                .await
+                {
+                    candidates = found;
+                }
+            }
         }
         let match_key = track.match_key();
         let mut ordered = candidates
@@ -497,9 +647,21 @@ impl ProviderManager {
                 .filter(|item| item.match_key() != match_key),
         );
         let mut errors = Vec::new();
-        for candidate in ordered {
+        // 搜索结果里同一首歌经常重复出现，只再试前几个候选，避免每个候选
+        // 都把整组脚本重新跑一遍。
+        for candidate in ordered.into_iter().take(LX_MAX_FALLBACK_CANDIDATES) {
+            if Instant::now() >= deadline {
+                errors.push("候选解析超时".to_string());
+                break;
+            }
             match self
-                .resolve_lx_track(&candidate, quality, allow_deep_fallback, excluded_sources)
+                .resolve_lx_track(
+                    &candidate,
+                    quality,
+                    allow_deep_fallback,
+                    excluded_sources,
+                    Some(deadline),
+                )
                 .await
             {
                 Ok(stream) => return Ok(stream),
@@ -676,12 +838,16 @@ impl ProviderManager {
             }
         }
 
-        match self
-            .resolve_lx_fallback(track, quality, true, &HashSet::new())
-            .await
-        {
-            Ok(stream) => return Ok(stream),
-            Err(error) => errors.push(format!("LX 音源：{}", error.user_message())),
+        if self.has_ready_lx_source() {
+            match self
+                .resolve_lx_fallback(track, quality, true, &HashSet::new(), LX_PLAYBACK_BUDGET)
+                .await
+            {
+                Ok(stream) => return Ok(stream),
+                Err(error) => errors.push(format!("LX 音源：{}", error.user_message())),
+            }
+        } else {
+            errors.push("LX 音源暂不可用（连续超时，已临时跳过）".to_string());
         }
 
         // If neither VIP account could play the song, keep the previous
@@ -743,8 +909,15 @@ impl ProviderManager {
         excluded_sources: &HashSet<String>,
     ) -> Result<StreamInfo> {
         if track.platform == MusicPlatform::Lx {
+            let deadline = Instant::now() + LX_RESOLVE_BUDGET;
             return self
-                .resolve_lx_track(track, quality, allow_deep_fallback, excluded_sources)
+                .resolve_lx_track(
+                    track,
+                    quality,
+                    allow_deep_fallback,
+                    excluded_sources,
+                    Some(deadline),
+                )
                 .await;
         }
 
@@ -776,12 +949,22 @@ impl ProviderManager {
             }
         }
 
-        match self
-            .resolve_lx_fallback(track, quality, allow_deep_fallback, excluded_sources)
-            .await
-        {
-            Ok(stream) => return Ok(stream),
-            Err(error) => errors.push(format!("LX 音源：{}", error.user_message())),
+        if self.has_ready_lx_source() {
+            match self
+                .resolve_lx_fallback(
+                    track,
+                    quality,
+                    allow_deep_fallback,
+                    excluded_sources,
+                    LX_RESOLVE_BUDGET,
+                )
+                .await
+            {
+                Ok(stream) => return Ok(stream),
+                Err(error) => errors.push(format!("LX 音源：{}", error.user_message())),
+            }
+        } else {
+            errors.push("LX 音源暂不可用（连续超时，已临时跳过）".to_string());
         }
 
         // Non-VIP accounts and anonymous playback fall back to the official
@@ -1464,6 +1647,18 @@ mod tests {
         let lx_only = HashSet::from(["lx:qq".to_string()]);
         assert!(manager.lx_sources_for(&track, &lx_only).is_empty());
         assert!(!official_source_excluded(MusicPlatform::QQMusic, &lx_only));
+    }
+
+    #[test]
+    fn failed_source_cools_down_and_recovers_after_reload() {
+        let manager = ProviderManager::new(vec![], None, Duration::ZERO);
+        assert!(manager.source_ready("dead"));
+        manager.note_source_result("dead", false);
+        assert!(manager.source_ready("dead"), "单次超时还不应跳过");
+        manager.note_source_result("dead", false);
+        assert!(!manager.source_ready("dead"), "连续超时应进入冷却");
+        manager.set_lx_sources(vec![]);
+        assert!(manager.source_ready("dead"), "音源热更新后应重置冷却");
     }
 
     #[test]

@@ -23,6 +23,8 @@ use crate::error::{AppError, Result};
 /// single-stream path to avoid connection and merge overhead.
 const MAX_SEGMENTS: u64 = 4;
 const MIN_SEGMENT_BYTES: u64 = 1024 * 1024;
+/// 连接不再有总时长限制，用“多久没收到数据”判断是否卡死。
+const STALL_TIMEOUT: Duration = Duration::from_secs(45);
 
 #[derive(Debug, Clone, Copy)]
 struct Segment {
@@ -300,7 +302,16 @@ pub async fn download(
                 let _ = file.flush().await;
                 return Err(AppError::Cancelled);
             }
-            chunk = response.chunk() => chunk?,
+            chunk = tokio::time::timeout(STALL_TIMEOUT, response.chunk()) => match chunk {
+                Ok(chunk) => chunk?,
+                Err(_) => {
+                    let _ = file.flush().await;
+                    return Err(AppError::provider(format!(
+                        "下载停滞：{} 秒没有收到数据",
+                        STALL_TIMEOUT.as_secs()
+                    )));
+                }
+            },
         };
         let Some(chunk) = chunk else { break };
         if chunk.is_empty() {
@@ -643,7 +654,16 @@ async fn download_segment(
                 let _ = file.flush().await;
                 return Err(AppError::Cancelled);
             }
-            chunk = response.chunk() => chunk?,
+            chunk = tokio::time::timeout(STALL_TIMEOUT, response.chunk()) => match chunk {
+                Ok(chunk) => chunk?,
+                Err(_) => {
+                    let _ = file.flush().await;
+                    return Err(AppError::provider(format!(
+                        "下载停滞：{} 秒没有收到数据",
+                        STALL_TIMEOUT.as_secs()
+                    )));
+                }
+            },
         };
         let Some(chunk) = chunk else { break };
         if chunk.is_empty() {
@@ -844,6 +864,61 @@ mod tests {
             }
         });
         (format!("http://{addr}"), ranges)
+    }
+
+    #[tokio::test]
+    async fn slow_download_outlives_the_old_short_request_timeout() {
+        // 32 字节、每 520ms 一个：总耗时约 16.6 秒，刚好超过旧的 15 秒
+        // 整体请求超时。下载客户端必须只看“多久没数据”，而不是总时长。
+        let body: Vec<u8> = (0..32).map(|index| (index % 251) as u8).collect();
+        let base = spawn_trickle_server(body.clone(), Duration::from_millis(520)).await;
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("slow.mp3");
+        let spec = DownloadSpec::new(
+            format!("{base}/slow.mp3"),
+            destination.clone(),
+            dir.path().join(".slow.mp3.part"),
+        )
+        .with_expected_size(Some(body.len() as u64));
+        let client =
+            crate::app::build_download_client(&crate::config::NetworkConfig::default()).unwrap();
+        let outcome = download(&client, &spec, &CancellationToken::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(outcome.size, body.len() as u64);
+        assert_eq!(std::fs::read(&destination).unwrap(), body);
+    }
+
+    async fn spawn_trickle_server(body: Vec<u8>, interval: Duration) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut buffer = [0u8; 4096];
+                    let _ = socket.read(&mut buffer).await;
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    if socket.write_all(header.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    for byte in &body {
+                        if socket.write_all(&[*byte]).await.is_err() {
+                            return;
+                        }
+                        sleep(interval).await;
+                    }
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        format!("http://{addr}")
     }
 
     #[tokio::test]

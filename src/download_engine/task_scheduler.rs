@@ -174,23 +174,42 @@ impl DownloadEngine {
         gate.lock().for_limit(limit)
     }
 
+    async fn acquire_resolve(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        let download_permits = self.config.snapshot().download.max_concurrent.max(1) as usize;
+        let gate = Self::gate_for(&self.resolve_gate, Self::resolve_permits(download_permits));
+        tokio::select! {
+            _ = cancel.cancelled() => Err(AppError::Cancelled),
+            permit = gate.acquire_owned() => {
+                permit.map_err(|_| AppError::internal("解析队列已关闭"))
+            }
+        }
+    }
+
     async fn resolve_stream(
         &self,
         task: &DownloadTask,
-        cancel: &CancellationToken,
         excluded_sources: &HashSet<String>,
     ) -> Result<StreamInfo> {
-        let download_permits = self.config.snapshot().download.max_concurrent.max(1) as usize;
-        let gate = Self::gate_for(&self.resolve_gate, Self::resolve_permits(download_permits));
-        let _permit = tokio::select! {
-            _ = cancel.cancelled() => return Err(AppError::Cancelled),
-            permit = gate.acquire_owned() => {
-                permit.map_err(|_| AppError::internal("解析队列已关闭"))?
-            }
-        };
         self.providers
             .get_music_url_excluding(&task.track, task.quality, excluded_sources)
             .await
+    }
+
+    /// 拿到解析名额后才把任务标成“解析中”。还没轮到解析的任务保持
+    /// “等待中”，否则几百首排队时整个列表看起来都像卡在解析里。
+    async fn mark_resolving(&self, task: &mut DownloadTask) -> Result<()> {
+        task.status = DownloadStatus::Resolving;
+        task.error = None;
+        task.started_at = Some(chrono::Local::now());
+        if task.target_path.is_none() {
+            task.target_path = self.planned_target_path(task);
+        }
+        self.tasks.update(task).await?;
+        self.emit(task);
+        Ok(())
     }
 
     pub fn task_repo(&self) -> &TaskRepo {
@@ -409,18 +428,15 @@ impl DownloadEngine {
             return Err(AppError::Cancelled);
         }
         let previous_source = task.source_used.clone();
-        task.status = DownloadStatus::Resolving;
         task.error = None;
-        task.started_at = Some(chrono::Local::now());
         if task.target_path.is_none() {
             task.target_path = self.planned_target_path(task);
         }
-        self.tasks.update(task).await?;
-        self.emit(task);
 
         // A concurrent task (or a task completed before restart) may already
         // satisfy the request.  Check before spending a provider lookup.
         if let Some(entry) = self.index.find_checked(&task.track, task.quality).await? {
+            self.mark_resolving(task).await?;
             self.complete_from_index(task, &entry).await?;
             return Ok(());
         }
@@ -432,14 +448,25 @@ impl DownloadEngine {
         };
         let cached_path = cached.as_ref().map(|entry| entry.path.clone());
         let stream = match &cached {
-            Some(entry) => StreamInfo::new(
-                entry.path.to_string_lossy().to_string(),
-                entry.quality,
-                format!("播放缓存 · {}", entry.source),
-            )
-            .with_ext(entry.ext.clone())
-            .with_size(entry.size),
-            None => self.resolve_stream(task, cancel, excluded_sources).await?,
+            Some(entry) => {
+                self.mark_resolving(task).await?;
+                StreamInfo::new(
+                    entry.path.to_string_lossy().to_string(),
+                    entry.quality,
+                    format!("播放缓存 · {}", entry.source),
+                )
+                .with_ext(entry.ext.clone())
+                .with_size(entry.size)
+            }
+            None => {
+                // 只有真正拿到解析名额才开始“解析中”，排队阶段保持等待，
+                // 否则大批量任务会全部显示成同一个卡住的状态。
+                let permit = self.acquire_resolve(cancel).await?;
+                self.mark_resolving(task).await?;
+                let resolved = self.resolve_stream(task, excluded_sources).await;
+                drop(permit);
+                resolved?
+            }
         };
         if cancel.is_cancelled() {
             return Err(AppError::Cancelled);

@@ -301,10 +301,14 @@ impl AppState {
     }
 }
 
-fn build_download_client(network: &NetworkConfig) -> Result<Client> {
+pub(crate) fn build_download_client(network: &NetworkConfig) -> Result<Client> {
+    // 下载客户端不能沿用接口请求的短超时：reqwest 的 `timeout` 覆盖整个
+    // 响应体，一首无损歌曲正常也要几十秒，15 秒上限会把大文件全部判超时，
+    // 任务只能在“重试另一个音源”之间空转。这里只限制连接和单次读取，
+    // 真正的停滞由下载器自己的无数据计时器负责。
     let mut builder = Client::builder()
-        .timeout(Duration::from_secs(network.request_timeout.max(1)))
         .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(45))
         .redirect(reqwest::redirect::Policy::limited(
             network.max_redirects.clamp(1, 20),
         ));

@@ -1,5 +1,10 @@
 #!/bin/bash
-# Persist the paths chosen on fnOS's "应用设置" page and start the app.
+# Persist optional paths entered on fnOS's "应用设置" page and start the app.
+#
+# Both fields are optional now: a fresh install writes an empty download_root
+# and lets the Web startup wizard collect the music path and admin credentials.
+# If the user does fill them here, they are written into the same config.toml
+# and the wizard will skip those sections.
 set -u
 umask 077
 
@@ -26,14 +31,12 @@ ADMIN_USER="$(trim_value "${wizard_admin_username:-}")"
 ADMIN_PASS="${wizard_admin_password:-}"
 
 # Saving settings must not implicitly start an app that the user stopped.
-# Distinguish "first setup" (no music_path state yet) from "configured but
-# intentionally stopped"; only the former and an already-running app restart.
+# First setup is detected from the config itself: an empty download_root means
+# the Web startup wizard has not run yet, so saving here should bring it up.
 WAS_RUNNING=0
 if "${APP_ROOT}/cmd/main" status >/dev/null 2>&1; then
     WAS_RUNNING=1
 fi
-FIRST_SETUP=0
-[ -f "${PKG_VAR}/music_path" ] || FIRST_SETUP=1
 
 if PROBLEM="$(admin_username_problem "${ADMIN_USER}")"; then
     warn "${PROBLEM}"
@@ -44,18 +47,11 @@ if PROBLEM="$(admin_password_problem "${ADMIN_PASS}")"; then
     exit 1
 fi
 
-if [ -z "${MUSIC_RAW}" ]; then
-    warn "请填写音乐库路径。"
-    exit 1
-fi
-
 CONFIG_PATH="$(resolve_config_path "${CONFIG_RAW}")"
-MUSIC_PATH="$(resolve_music_path "${MUSIC_RAW}")"
 CONFIG_PATH="$(readlink -m "${CONFIG_PATH}" 2>/dev/null || printf '%s' "${CONFIG_PATH}")"
-MUSIC_PATH="$(readlink -m "${MUSIC_PATH}" 2>/dev/null || printf '%s' "${MUSIC_PATH}")"
 
-if ! mkdir -p "$(dirname "${CONFIG_PATH}")" "${MUSIC_PATH}" 2>/dev/null; then
-    warn "无法创建配置或音乐库目录。"
+if ! mkdir -p "$(dirname "${CONFIG_PATH}")" 2>/dev/null; then
+    warn "无法创建配置目录。"
     exit 1
 fi
 
@@ -75,10 +71,25 @@ if [ ! -f "${CONFIG_PATH}" ]; then
     fi
 fi
 
-if ! set_download_root "${CONFIG_PATH}" "${MUSIC_PATH}"; then
-    warn "无法写入配置文件：${CONFIG_PATH}"
-    exit 1
+FIRST_SETUP=0
+if [ -z "$(config_value "${CONFIG_PATH}" download_root)" ]; then
+    FIRST_SETUP=1
 fi
+
+MUSIC_PATH=""
+if [ -n "${MUSIC_RAW}" ]; then
+    MUSIC_PATH="$(resolve_music_path "${MUSIC_RAW}")"
+    MUSIC_PATH="$(readlink -m "${MUSIC_PATH}" 2>/dev/null || printf '%s' "${MUSIC_PATH}")"
+    if ! mkdir -p "${MUSIC_PATH}" 2>/dev/null; then
+        warn "无法创建音乐库目录。"
+        exit 1
+    fi
+    if ! set_download_root "${CONFIG_PATH}" "${MUSIC_PATH}"; then
+        warn "无法写入配置文件：${CONFIG_PATH}"
+        exit 1
+    fi
+fi
+
 if [ -n "${ADMIN_USER}" ] || [ -n "${ADMIN_PASS}" ]; then
     if ! set_auth_credentials "${CONFIG_PATH}" "${ADMIN_USER}" "${ADMIN_PASS}"; then
         warn "无法更新管理员账号密码：${CONFIG_PATH}（请确认配置文件中存在 [auth] 段）"
@@ -88,15 +99,22 @@ fi
 chmod 600 "${CONFIG_PATH}" 2>/dev/null || true
 if id "${APP_USER}" >/dev/null 2>&1; then
     chown "${APP_USER}:${APP_GROUP}" "${CONFIG_PATH}" 2>/dev/null || true
-    case "${MUSIC_PATH}" in
-        "${PKG_HOME}"/*|"${PKG_VAR}"/*)
-            chown "${APP_USER}:${APP_GROUP}" "${MUSIC_PATH}" 2>/dev/null || true
-            ;;
-    esac
+    if [ -n "${MUSIC_PATH}" ]; then
+        case "${MUSIC_PATH}" in
+            "${PKG_HOME}"/*|"${PKG_VAR}"/*)
+                chown "${APP_USER}:${APP_GROUP}" "${MUSIC_PATH}" 2>/dev/null || true
+                ;;
+        esac
+    fi
 fi
 
 write_state "config_path" "${CONFIG_PATH}"
-write_state "music_path" "${MUSIC_PATH}"
+if [ -n "${MUSIC_PATH}" ]; then
+    write_state "music_path" "${MUSIC_PATH}"
+else
+    # Empty here means "let the Web wizard decide"; drop a stale gate value.
+    rm -f "${PKG_VAR}/music_path" 2>/dev/null || true
+fi
 rewrite_wizard_defaults "${APP_ROOT}/wizard/config" "${CONFIG_PATH}" "${MUSIC_PATH}"
 
 if [ "${WAS_RUNNING}" -eq 1 ] || [ "${FIRST_SETUP}" -eq 1 ]; then

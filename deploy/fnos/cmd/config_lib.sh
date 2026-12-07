@@ -202,16 +202,24 @@ set_download_root() {
 # The wizard JSON is kept with one text field per line so this small sed
 # replacement works without requiring Python/TOML on the NAS. Admin credential
 # fields are intentionally left blank so saving the page does not reset them.
+# An empty music path leaves the field's default untouched, so a first install
+# can still hint the conventional share without persisting it.
 rewrite_wizard_defaults() {
     local wizard="$1" config="$2" music="$3"
     [ -f "${wizard}" ] || return 0
     local config_escaped music_escaped
     config_escaped="$(printf '%s' "${config}" | sed 's/[\\&|]/\\&/g')"
-    music_escaped="$(printf '%s' "${music}" | sed 's/[\\&|]/\\&/g')"
-    sed -i \
-        -e "s|\"field\":\"wizard_config_path\"\\(.*\\)\"initValue\":\"[^\"]*\"|\"field\":\"wizard_config_path\"\\1\"initValue\":\"${config_escaped}\"|" \
-        -e "s|\"field\":\"wizard_music_path\"\\(.*\\)\"initValue\":\"[^\"]*\"|\"field\":\"wizard_music_path\"\\1\"initValue\":\"${music_escaped}\"|" \
-        "${wizard}" 2>/dev/null || true
+    if [ -n "${music}" ]; then
+        music_escaped="$(printf '%s' "${music}" | sed 's/[\\&|]/\\&/g')"
+        sed -i \
+            -e "s|\"field\":\"wizard_config_path\"\\(.*\\)\"initValue\":\"[^\"]*\"|\"field\":\"wizard_config_path\"\\1\"initValue\":\"${config_escaped}\"|" \
+            -e "s|\"field\":\"wizard_music_path\"\\(.*\\)\"initValue\":\"[^\"]*\"|\"field\":\"wizard_music_path\"\\1\"initValue\":\"${music_escaped}\"|" \
+            "${wizard}" 2>/dev/null || true
+    else
+        sed -i \
+            -e "s|\"field\":\"wizard_config_path\"\\(.*\\)\"initValue\":\"[^\"]*\"|\"field\":\"wizard_config_path\"\\1\"initValue\":\"${config_escaped}\"|" \
+            "${wizard}" 2>/dev/null || true
+    fi
 }
 
 path_is_safe() {

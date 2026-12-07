@@ -1,9 +1,10 @@
 #!/bin/bash
-# Validate the paths entered on fnOS's "应用设置" page.
+# Validate the optional config path entered on fnOS's "应用设置" page.
 #
 # This script runs before the page is submitted. It deliberately does not
 # persist anything: config_callback is the single place that writes state, so
-# a failed save cannot leave the app half-configured.
+# a failed save cannot leave the app half-configured. The music library and
+# admin credentials are configured by the Web startup wizard instead.
 set -u
 umask 077
 
@@ -26,40 +27,16 @@ warn() {
 
 CONFIG_RAW="$(trim_value "${wizard_config_path:-}")"
 MUSIC_RAW="$(trim_value "${wizard_music_path:-}")"
-ADMIN_USER="$(trim_value "${wizard_admin_username:-}")"
-ADMIN_PASS="${wizard_admin_password:-}"
-
-if PROBLEM="$(admin_username_problem "${ADMIN_USER}")"; then
-    warn "${PROBLEM}"
-    exit 1
-fi
-if PROBLEM="$(admin_password_problem "${ADMIN_PASS}")"; then
-    warn "${PROBLEM}"
-    exit 1
-fi
-
-if [ -z "${MUSIC_RAW}" ]; then
-    # This hook may run when the settings page is opened, before the user has
-    # typed anything. Leave the page usable; config_callback enforces the
-    # required music path when the form is actually submitted.
-    exit 0
-fi
 
 CONFIG_PATH="$(resolve_config_path "${CONFIG_RAW}")"
-MUSIC_PATH="$(resolve_music_path "${MUSIC_RAW}")"
 
 if ! path_is_safe "${CONFIG_PATH}" || [ "${CONFIG_PATH}" = "/" ] || [ -d "${CONFIG_PATH}" ]; then
     warn "配置文件路径无效：${CONFIG_PATH}"
     exit 1
 fi
-if ! path_is_safe "${MUSIC_PATH}" || [ "${MUSIC_PATH}" = "/" ]; then
-    warn "音乐库路径无效：${MUSIC_PATH}"
-    exit 1
-fi
 
 # Normalize lexical ".." without requiring the target to exist yet.
 CONFIG_PATH="$(readlink -m "${CONFIG_PATH}" 2>/dev/null || printf '%s' "${CONFIG_PATH}")"
-MUSIC_PATH="$(readlink -m "${MUSIC_PATH}" 2>/dev/null || printf '%s' "${MUSIC_PATH}")"
 
 CONFIG_PARENT="$(dirname "${CONFIG_PATH}")"
 if ! mkdir -p "${CONFIG_PARENT}" 2>/dev/null; then
@@ -68,6 +45,20 @@ if ! mkdir -p "${CONFIG_PARENT}" 2>/dev/null; then
 fi
 if [ ! -w "${CONFIG_PARENT}" ]; then
     warn "配置文件目录不可写：${CONFIG_PARENT}"
+    exit 1
+fi
+
+# The music library is normally left blank here and filled in by the Web
+# startup wizard. If a caller does provide it, validate it like before.
+if [ -z "${MUSIC_RAW}" ]; then
+    exit 0
+fi
+
+MUSIC_PATH="$(resolve_music_path "${MUSIC_RAW}")"
+MUSIC_PATH="$(readlink -m "${MUSIC_PATH}" 2>/dev/null || printf '%s' "${MUSIC_PATH}")"
+
+if ! path_is_safe "${MUSIC_PATH}" || [ "${MUSIC_PATH}" = "/" ]; then
+    warn "音乐库路径无效：${MUSIC_PATH}"
     exit 1
 fi
 

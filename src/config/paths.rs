@@ -93,13 +93,21 @@ pub fn resolve_paths(
     config_dir: &Path,
 ) -> Result<crate::config::app_config::ResolvedPaths> {
     let data_dir = expand_path(&config.paths.data_dir, config_dir)?;
+    // 首次启动引导完成前 `download_root` 允许为空：先落在数据目录下的
+    // downloads 作为临时库，保证服务能启动并打开初始化页面；引导保存后
+    // 立即切换为用户选择的真实音乐库。
+    let download_root = if config.paths.download_root.trim().is_empty() {
+        data_dir.join("downloads")
+    } else {
+        expand_path(&config.paths.download_root, config_dir)?
+    };
     let download_cache_dir = if config.paths.download_cache_dir.trim().is_empty() {
         data_dir.join("download-cache")
     } else {
         expand_path(&config.paths.download_cache_dir, config_dir)?
     };
     Ok(crate::config::app_config::ResolvedPaths {
-        download_root: expand_path(&config.paths.download_root, config_dir)?,
+        download_root,
         temp_dir: expand_path(&config.paths.temp_dir, config_dir)?,
         download_cache_dir,
         data_dir,

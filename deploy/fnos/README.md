@@ -65,30 +65,25 @@ git push origin v1.0.17
 | 内容 | 路径 |
 | --- | --- |
 | 程序 | `TRIM_APPDEST`（`/var/apps/flux-music/target`） |
-| 配置 | 默认 `TRIM_PKGETC/config.toml`，可在应用设置中改路径 |
+| 配置 | 默认 `TRIM_PKGETC/config.toml`，可在应用设置中改路径；Web 启动引导写入的就是这个文件 |
 | SQLite / 音源缓存 / 单曲下载缓存 / 日志 | `TRIM_PKGVAR`（下载缓存默认 `TRIM_PKGVAR/download-cache`） |
-| 音乐库 | 默认 `shares/flux-music`（共享目录），也可填已有绝对路径 |
+| 音乐库 | 首次启动时在 Web 引导页填写，可指向共享目录或已有绝对路径 |
 | 服务端口 | `3080` |
 
-`cmd/install_init` 首次安装时生成随机 `encrypt_key` 和完整配置，并把配置路径写入 `var/config_path`。升级会保留 `config.toml`、数据库和共享音乐库；卸载也不会删除 `var/` 和 `shares/`。
+`cmd/install_init` 首次安装时生成随机 `encrypt_key` 和完整配置（其中 `download_root` 留空），并把配置路径写入 `var/config_path`。升级会保留 `config.toml`、数据库和共享音乐库；卸载也不会删除 `var/` 和 `shares/`。
 
-## 首次安装与“应用设置”
+## 首次启动引导
 
-`wizard/config` 不是空数组，安装后应用中心的“应用设置”会显示：
+安装完成后不需要先去“应用设置”保存。直接打开 Flux Music 时：
 
-- **配置文件路径**：默认 `config.toml`，由安装脚本自动生成；包目录可写时，首次打开会显示实际绝对路径。
-- **音乐库路径**：默认 `shares/flux-music`，可以改成已有音乐目录的绝对路径。
-- **管理员账号**：留空表示保持当前账号；首次安装留空时使用配置里的 `admin`。
-- **管理员密码**：至少 8 位，留空表示不修改；首次安装留空时仍需在 Web 初始化页面设置密码。
+1. `cmd/main start` 只要配置文件存在就启动服务；`download_root` 为空时，先临时使用数据目录下的 `downloads`，让 Web 能打开。
+2. 首次访问 Web 会跳转到 `/setup` 启动引导页，填写**音乐库存储路径**与**管理员账号密码**。
+3. 保存后写入应用实际加载的 `config.toml`（默认 `TRIM_PKGETC/config.toml`），同时同步 `var/music_path`、`var/config_path` 状态文件，然后进入首页。
+4. 之后每次启动都会读取该文件；只要 `download_root` 非空且 `[auth]` 已配置，就直接进入登录页，不再显示引导。
 
-安装完成后应用**不会自动启动**。`cmd/main start` 只有读到 `var/music_path` 才会启动；这个文件只由 `config_callback` 在“应用设置”保存成功后写入。因此：
+“应用设置”页仍然保留，但只用于调整配置文件位置；音乐库路径与管理员账号密码统一在 Web 启动引导里设置，登录后也可以在「系统设置」中修改。安装后直接打开应用（或在此页保存一次）即会启动服务，首次访问由 Web 引导完成初始化。`config_init` 会校验配置文件目录是否存在、是否可写；如果调用方额外提供了音乐库路径，也会一并校验。
 
-1. 安装完成后，进入应用中心 → Flux Music → 应用设置。
-2. 确认配置文件路径与音乐库路径，按需填写管理员账号和新密码，点击保存。
-3. `config_callback` 会更新 `download_root` 和 `[auth]`、写入 `var/config_path` 和 `var/music_path`，然后自动重启服务。
-4. 服务启动后打开 Flux Music，在「系统设置」中即可编辑完整 `config.toml` 并保存；也可以直接编辑文件后重启应用。`cmd/main` 不会再用启动状态覆盖 `download_root`，因此配置里的音乐库路径在重启后生效。修改账号密码后，旧 Web 会话会失效，需要用新凭据重新登录。
-
-如果保存前手动点“启动”，会提示“请先在飞牛应用设置中配置音乐库路径并保存”。`config_init` 会在保存前检查目录是否存在、是否可写，以及管理员密码是否达到 8 位；失败时不会写入状态，应用保持停止。
+`config.toml` 已包含这些配置的旧安装（包括从旧版本升级）不会触发引导，行为与之前一致。
 
 音乐库可以指向飞牛「远程挂载」中的 WebDAV、网盘或 rclone 挂载目录。下载器会先写入本机应用数据目录下的 `download-cache/<任务ID>/`，完成分片合并和标签写入后再顺序复制到音乐库；发布成功后只清理该任务的缓存目录。因此远程盘不需要支持随机 `seek`、`copy_file_range` 或跨文件系统 `rename`。代价是单曲下载期间会额外占用一份本机临时空间，多个任务之间互不影响。
 
@@ -107,7 +102,7 @@ git push origin v1.0.17
 
 只会同步已有本地文件、且能在飞牛音乐曲库中匹配到的本地歌单。匹配先后按文件路径末三段、歌曲名+歌手；远端同名歌单会被保留，Flux 新建时使用“歌单名 · Flux Music”。映射保存在数据目录的 `fn_music_sync.json`，后续按差异增删曲目。
 
-从旧版本升级时，`upgrade_callback` 会把已有 `download_root` 迁移成 `var/music_path`，老用户不需要重新配置；全新安装仍然必须先在应用设置里保存一次。
+从旧版本升级时，`upgrade_callback` 会把已有 `download_root` 迁移成 `var/music_path`，老用户不需要重新配置；全新安装则直接打开 Web，由启动引导完成存储路径与账号密码初始化。
 
 
 > 当前包按 `run-as: package` 运行，不依赖 Docker。目标机需要 fnOS 1.2.x 或更高版本；安装前请确认设备架构与 FPK 后缀匹配（x86 / ARM）。

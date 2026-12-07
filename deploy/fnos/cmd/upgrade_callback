@@ -26,7 +26,8 @@ if [ -z "${MUSIC_PATH}" ]; then
 fi
 
 # Existing installs already had a working library. Carry it forward; a fresh
-# install does not run this callback, so it still has to configure the path.
+# install does not run this callback and starts with an empty download_root,
+# so its first Web visit runs the startup wizard.
 if [ -n "${MUSIC_PATH}" ]; then
     write_state "config_path" "${CONFIG_PATH}"
     write_state "music_path" "${MUSIC_PATH}"

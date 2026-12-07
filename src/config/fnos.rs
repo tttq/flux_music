@@ -1,6 +1,9 @@
 //! Detection helpers for the fnOS host that Flux Music is running on.
 
-use std::{env, fs, path::Path};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+};
 
 /// fnOS serves its web UI and the Music API on the same local port by default.
 pub const FNOS_MUSIC_DEFAULT_URL: &str = "http://127.0.0.1:5666";
@@ -26,6 +29,18 @@ pub fn is_running_on_fnos() -> bool {
             body.contains("fnos") || body.contains("fnnas")
         })
         .unwrap_or(false)
+}
+
+/// The shared library directory created by the fnOS package's `config/resource`
+/// declaration. Used as the suggested value on the first-run setup page.
+pub fn default_share_root() -> Option<PathBuf> {
+    if !is_running_on_fnos() {
+        return None;
+    }
+    let app_dest = env::var_os("TRIM_APPDEST")?;
+    let package_root = Path::new(&app_dest).parent()?;
+    let share = package_root.join("shares").join("flux-music");
+    share.is_dir().then_some(share)
 }
 
 /// The local Music API address to use when the user has not entered one.

@@ -58,6 +58,18 @@ impl Default for AppConfig {
     }
 }
 
+impl AppConfig {
+    /// 是否还需要执行首次启动引导。
+    ///
+    /// 只有「音乐库存储路径」与「登录账号密码」都已写入配置文件时才跳过：
+    /// 新安装的 fnOS 包会生成 `download_root = ""` 与空密码的模板，第一次
+    /// 打开 Web 页面即进入引导；已经配置过的用户（配置文件里有这两项）直接
+    /// 启动，不再打扰。
+    pub fn needs_first_run_setup(&self) -> bool {
+        !self.paths.download_root_configured() || !self.auth.is_configured()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct BasicConfig {
@@ -162,6 +174,17 @@ pub struct PathsConfig {
 impl Default for PathsConfig {
     fn default() -> Self {
         AppConfig::default().paths
+    }
+}
+
+impl PathsConfig {
+    /// 音乐库存储路径是否已完成配置。
+    ///
+    /// 空值与未展开的安装模板占位（例如 `@DOWNLOAD_ROOT@`）都视为未配置，
+    /// 由首次启动引导让用户填写真实目录。
+    pub fn download_root_configured(&self) -> bool {
+        let value = self.download_root.trim();
+        !value.is_empty() && !(value.starts_with('@') && value.ends_with('@'))
     }
 }
 

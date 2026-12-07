@@ -14,20 +14,14 @@ APP_GROUP="${TRIM_GROUPNAME:-${APP_USER}}"
 # shellcheck source=config_lib.sh
 . "$(dirname "$0")/config_lib.sh"
 
-SHARE_DIR="$(resolve_music_path "shares/flux-music")"
 CONFIG="${PKG_ETC}/config.toml"
 TEMPLATE="${APP_HOME}/config.toml.in"
 
-mkdir -p "${PKG_VAR}" "${PKG_ETC}" "${PKG_HOME}" "${SHARE_DIR}" \
+mkdir -p "${PKG_VAR}" "${PKG_ETC}" "${PKG_HOME}" \
     "${PKG_VAR}/sources" "${PKG_VAR}/logs" "${PKG_VAR}/downloads/.temp" 2>/dev/null || true
 
 if id "${APP_USER}" >/dev/null 2>&1; then
     chown -R "${APP_USER}:${APP_GROUP}" "${PKG_VAR}" "${PKG_ETC}" 2>/dev/null || true
-    # Only take ownership of the fallback library. A real fnOS share is managed
-    # by config/resource, and recursively chowning it could touch existing music.
-    case "${SHARE_DIR}" in
-        "${PKG_HOME}"/*) chown -R "${APP_USER}:${APP_GROUP}" "${SHARE_DIR}" 2>/dev/null || true ;;
-    esac
 fi
 
 if [ ! -f "${CONFIG}" ]; then
@@ -36,10 +30,11 @@ if [ ! -f "${CONFIG}" ]; then
         # Generate the full, editable configuration rather than a minimal file.
         # Keeping the template in app/ means a future package upgrade can add
         # fields without duplicating a large heredoc in this script.
+        # download_root stays empty on purpose: the first Web visit runs the
+        # startup wizard and writes the real path into this same file.
         sed \
             -e "s|@BIND_ADDRESS@|$(sed_escape "0.0.0.0:${PORT}")|g" \
             -e "s|@ENCRYPT_KEY@|$(sed_escape "${KEY}")|g" \
-            -e "s|@DOWNLOAD_ROOT@|$(sed_escape "${SHARE_DIR}")|g" \
             -e "s|@DOWNLOAD_CACHE_DIR@|$(sed_escape "${PKG_VAR}/download-cache")|g" \
             -e "s|@TEMP_DIR@|$(sed_escape "${PKG_VAR}/downloads/.temp")|g" \
             -e "s|@DATA_DIR@|$(sed_escape "${PKG_VAR}")|g" \
@@ -63,7 +58,7 @@ password = ""
 session_hours = 168
 
 [paths]
-download_root = "${SHARE_DIR}"
+download_root = ""
 download_cache_dir = "${PKG_VAR}/download-cache"
 temp_dir = "${PKG_VAR}/downloads/.temp"
 data_dir = "${PKG_VAR}"

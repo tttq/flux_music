@@ -2,8 +2,8 @@
 # The app directory is unpacked by the package manager; make sure the native
 # binary and lifecycle scripts survived archive extraction with exec bits.
 #
-# No music_path state is written here on purpose. A fresh install must stay
-# stopped until the user confirms the music library on the "应用设置" page.
+# No music_path state is written here on purpose. A fresh install starts with
+# an empty download_root so the first Web visit runs the startup wizard.
 set -u
 
 APP_ROOT="$(cd "$(dirname "$0")/.." 2>/dev/null && pwd)"
@@ -20,13 +20,11 @@ APP_GROUP="${TRIM_GROUPNAME:-${APP_USER}}"
 chmod +x "${APP_HOME}/flux_music" 2>/dev/null || true
 chmod +x "$(dirname "$0")"/* 2>/dev/null || true
 
-# Show the real paths on the first settings page when the package directory is
-# writable. If not, wizard/config keeps its portable relative defaults.
+# Show the real config path on the first settings page when the package
+# directory is writable. The music path is left empty on purpose: the Web
+# startup wizard is the primary place to choose it, and the settings page is
+# only an optional shortcut.
 CONFIG_PATH="${PKG_ETC}/config.toml"
-MUSIC_PATH="$(resolve_music_path "shares/flux-music")"
-if [ -e "${MUSIC_PATH}" ]; then
-    MUSIC_PATH="$(readlink -f "${MUSIC_PATH}" 2>/dev/null || printf '%s' "${MUSIC_PATH}")"
-fi
-rewrite_wizard_defaults "${APP_ROOT}/wizard/config" "${CONFIG_PATH}" "${MUSIC_PATH}"
+rewrite_wizard_defaults "${APP_ROOT}/wizard/config" "${CONFIG_PATH}" ""
 
 exit 0

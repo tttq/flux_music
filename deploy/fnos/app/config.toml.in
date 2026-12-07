@@ -11,14 +11,16 @@ encrypt_key = "@ENCRYPT_KEY@"
 log_level = "info"
 
 [auth]
-# 首次打开 Web 页面会进入初始化页面，设置登录账号和至少 8 位密码。
-# 也可以在飞牛「应用设置」或 Web「系统设置」中修改；保存后需要重新登录。
+# 首次打开 Web 页面会进入启动引导：填写音乐库存储路径与登录账号密码，
+# 保存后写入本文件，之后启动直接使用。也可以在 Web「系统设置」中修改。
 username = "admin"
 password = ""
 session_hours = 168
 
 [paths]
-download_root = "@DOWNLOAD_ROOT@"
+# 留空表示尚未初始化：服务仍会启动，但 Web 会停留在启动引导页，
+# 由用户填写真实音乐库路径后写入这里。
+download_root = ""
 download_cache_dir = "@DOWNLOAD_CACHE_DIR@"
 # 旧版临时目录字段，仅为兼容保留。
 temp_dir = "@TEMP_DIR@"

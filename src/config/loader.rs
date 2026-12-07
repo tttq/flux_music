@@ -511,6 +511,37 @@ mod tests {
         assert!(validate(&config).is_ok());
     }
 
+    #[test]
+    fn empty_download_root_falls_back_to_data_dir_when_resolving() {
+        let mut config = AppConfig::default();
+        config.paths.data_dir = "/var/lib/flux-music".to_string();
+        config.paths.download_root.clear();
+        let resolved =
+            paths::resolve_paths(&config, Path::new("/var/lib/flux-music")).expect("paths resolve");
+        assert_eq!(
+            resolved.download_root,
+            Path::new("/var/lib/flux-music/downloads")
+        );
+    }
+
+    #[test]
+    fn first_run_setup_requires_both_library_path_and_credentials() {
+        let mut config = AppConfig::default();
+        // The built-in default is a valid path but has no password: still setup.
+        assert!(config.needs_first_run_setup());
+        config.auth.username = "admin".to_string();
+        config.auth.password = "x".repeat(crate::config::app_config::MIN_PASSWORD_CHARS);
+        assert!(!config.needs_first_run_setup());
+
+        // A template placeholder counts as unset even when auth is configured.
+        config.paths.download_root = "@DOWNLOAD_ROOT@".to_string();
+        assert!(config.needs_first_run_setup());
+        config.paths.download_root = "   ".to_string();
+        assert!(config.needs_first_run_setup());
+        config.paths.download_root = "/srv/music".to_string();
+        assert!(!config.needs_first_run_setup());
+    }
+
     fn load_with_overrides(overrides: &CliOverrides) -> AppConfig {
         // Avoid reading a developer's real config file.
         let dir = tempfile::tempdir().unwrap();

@@ -18,7 +18,9 @@ APP_NAME="flux-music"
 CONFIG="${PKG_ETC}/config.toml"
 if [ -f "${PKG_VAR}/config_path" ]; then
     saved_config="$(cat "${PKG_VAR}/config_path" 2>/dev/null || true)"
-    [ -n "${saved_config}" ] && CONFIG="${saved_config}"
+    if [ -n "${saved_config}" ] && [ -f "${saved_config}" ]; then
+        CONFIG="${saved_config}"
+    fi
 fi
 
 warn() {
@@ -26,19 +28,6 @@ warn() {
         printf '%s\n' "$1" > "${TRIM_TEMP_LOGFILE}" 2>/dev/null || true
     fi
     printf '%s\n' "$1" >&2
-}
-
-resolve_library() {
-    # Only the path saved through fnOS's settings page counts. In particular,
-    # do not fall back to shares/flux-music here: the whole point is that the
-    # service must not start before the user has confirmed the music path.
-    local state="${PKG_VAR}/music_path"
-    [ -f "${state}" ] || return 1
-    local library
-    library="$(cat "${state}" 2>/dev/null || true)"
-    [ -n "${library}" ] || return 1
-    [ -d "${library}" ] || return 1
-    readlink -f "${library}" 2>/dev/null || printf '%s\n' "${library}"
 }
 
 read_pid() {
@@ -78,17 +67,17 @@ start() {
         warn "找不到可执行文件：${BIN}"
         return 1
     fi
-    if ! resolve_library >/dev/null 2>&1; then
-        warn "请先在飞牛“应用设置”中配置音乐库路径并保存，保存后应用会自动启动。"
-        return 1
+    # A fresh install starts even when download_root is still empty: the Web
+    # page then shows the startup wizard and writes the real music path and
+    # admin credentials into this config file. Existing configurations are
+    # used as-is, so no fnOS "应用设置" round-trip is required.
+    if [ ! -f "${CONFIG}" ]; then
+        "${APP_ROOT}/cmd/install_init" >/dev/null 2>&1 || true
     fi
     if [ ! -f "${CONFIG}" ]; then
-        warn "找不到配置文件：${CONFIG}，请先在“应用设置”中保存配置。"
+        warn "找不到配置文件：${CONFIG}，请重新安装 Flux Music。"
         return 1
     fi
-    # config.toml is the source of truth for download_root so edits made in the
-    # Web settings page (or directly in the file) take effect after restart.
-    # The saved music_path state above is only the install-time startup gate.
     mkdir -p "${PKG_VAR}" "${PKG_ETC}" 2>/dev/null || true
     rotate_log
     cd "${APP_HOME}" || return 1

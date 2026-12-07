@@ -16,7 +16,11 @@ use topcoat::{
 use crate::{
     app::AppState,
     auth::{AuthService, SESSION_COOKIE},
-    config::{app_config::AuthConfig, loader::ConfigManager},
+    config::{
+        app_config::{AppConfig, AuthConfig},
+        loader::ConfigManager,
+        paths,
+    },
     ui::render,
 };
 
@@ -50,6 +54,9 @@ pub struct SetupForm {
     pub password: String,
     #[serde(default)]
     pub confirm: String,
+    /// 音乐库存储路径。首次启动引导里填写，保存进 config.toml。
+    #[serde(default)]
+    pub download_root: String,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -125,10 +132,28 @@ fn login_form(next: &str, username: &str) -> String {
     )
 }
 
-fn setup_form(username: &str) -> String {
-    format!(
-        r#"<form method="post" action="/setup" onsubmit="return validateSetup(this)">
-  <div class="field-row"><label class="field" for="setup-username">账号</label>
+fn setup_form(
+    config: &AppConfig,
+    config_path: &str,
+    default_root: &str,
+    needs_path: bool,
+    needs_auth: bool,
+) -> String {
+    let mut fields = String::new();
+    if needs_path {
+        fields.push_str(&format!(
+            r#"<div class="field-row"><label class="field" for="setup-root">音乐库存储路径</label>
+    <input id="setup-root" type="text" name="download_root" value="{value}" placeholder="{placeholder}" autocomplete="off" required>
+    <div class="muted small" style="margin-top:5px">填写存放音乐文件的目录（绝对路径）。保存前服务会临时使用 <span class="mono">{fallback}</span>。</div>
+  </div>"#,
+            value = render::attr(&config.paths.download_root),
+            placeholder = render::attr(default_root),
+            fallback = render::esc(default_root),
+        ));
+    }
+    if needs_auth {
+        fields.push_str(&format!(
+            r#"<div class="field-row"><label class="field" for="setup-username">账号</label>
     <input id="setup-username" type="text" name="username" value="{username}" autocomplete="username" required>
   </div>
   <div class="field-row"><label class="field" for="setup-password">登录密码</label>
@@ -141,7 +166,14 @@ fn setup_form(username: &str) -> String {
   <div class="actions" style="margin-bottom:14px">
     <button class="btn small" type="button" onclick="fillRandomPassword('setup-password','setup-confirm')">生成随机密码</button>
     <button class="btn small" type="button" onclick="togglePassword('setup-password')">显示/隐藏</button>
-  </div>
+  </div>"#,
+            username = render::attr(&config.auth.username),
+        ));
+    }
+    format!(
+        r#"<form method="post" action="/setup" onsubmit="return validateSetup(this)">
+  {fields}
+  <div class="muted small" style="margin:10px 0 14px">保存后会写入 <span class="mono">{path}</span>，下次启动直接使用，不再要求初始化。</div>
   <button class="btn primary" type="submit" style="width:100%">保存并进入 Flux Music</button>
 </form>
 <script>
@@ -163,22 +195,27 @@ function togglePassword(id) {{
   input.type = input.type === 'password' ? 'text' : 'password';
 }}
 function validateSetup(form) {{
-  var password = form.querySelector('[name=password]').value;
-  var confirm = form.querySelector('[name=confirm]').value;
-  if (password.length < 8) {{ alert('密码至少需要 8 个字符'); return false; }}
-  if (password !== confirm) {{ alert('两次输入的密码不一致'); return false; }}
+  var root = form.querySelector('[name=download_root]');
+  if (root && !root.value.trim()) {{ alert('请填写音乐库存储路径'); root.focus(); return false; }}
+  var password = form.querySelector('[name=password]');
+  var confirm = form.querySelector('[name=confirm]');
+  if (password && confirm) {{
+    if (password.value.length < 8) {{ alert('密码至少需要 8 个字符'); return false; }}
+    if (password.value !== confirm.value) {{ alert('两次输入的密码不一致'); return false; }}
+  }}
   return true;
 }}
 </script>"#,
-        username = render::attr(username),
+        fields = fields,
+        path = render::esc(config_path),
     )
 }
 
 #[route(GET "/login")]
 pub async fn login_page(cx: &Cx) -> Result<Html<String>> {
     let state = app(cx);
-    let config = state.config.snapshot().auth;
-    if !config.is_configured() {
+    let config = state.config.snapshot();
+    if !config.auth.is_configured() {
         return Err(see_other("/setup").into());
     }
     if state.auth.is_session_valid(&session_token(cx)) {
@@ -194,7 +231,7 @@ pub async fn login_page(cx: &Cx) -> Result<Html<String>> {
 {form}
 <p class="auth-hint">账号密码在 <span class="mono">config.toml</span> 的 <span class="mono">[auth]</span> 中配置，登录后可在系统设置里修改。</p>"#,
         flash = render::flash(query.msg.as_deref(), query.err.as_deref()),
-        form = login_form(&next, ""),
+        form = login_form(&next, &config.auth.username),
     );
     Ok(Html(render::auth_page("登录", &body)))
 }
@@ -202,13 +239,14 @@ pub async fn login_page(cx: &Cx) -> Result<Html<String>> {
 #[route(POST "/login")]
 pub async fn login(cx: &Cx, Form(form): Form<LoginForm>) -> Result<SeeOther> {
     let state = app(cx);
-    let config = state.config.snapshot().auth;
-    if !config.is_configured() {
+    let config = state.config.snapshot();
+    if !config.auth.is_configured() {
         return Ok(see_other("/setup"));
     }
+    let auth = config.auth;
     if !state
         .auth
-        .verify_credentials(&config, &form.username, &form.password)
+        .verify_credentials(&auth, &form.username, &form.password)
     {
         tokio::time::sleep(std::time::Duration::from_millis(350)).await;
         return Ok(see_other(format!(
@@ -217,66 +255,148 @@ pub async fn login(cx: &Cx, Form(form): Form<LoginForm>) -> Result<SeeOther> {
             encode(&safe_next(&form.next))
         )));
     }
-    let token = state.auth.create_session(&config);
-    set_session_cookie(cx, &token, &config);
+    let token = state.auth.create_session(&auth);
+    set_session_cookie(cx, &token, &auth);
     Ok(see_other(safe_next(&form.next)))
 }
 
 #[route(GET "/setup")]
 pub async fn setup_page(cx: &Cx) -> Result<Html<String>> {
     let state = app(cx);
-    let config = state.config.snapshot().auth;
-    if config.is_configured() {
+    let config = state.config.snapshot();
+    if !config.needs_first_run_setup() {
         return Err(see_other("/login").into());
     }
+    // 账号已配置、只缺存储路径时，必须先登录，避免匿名请求改配置。
+    if config.auth.is_configured() && !state.auth.is_session_valid(&session_token(cx)) {
+        return Err(see_other("/login?next=/setup").into());
+    }
+    let needs_auth = !config.auth.is_configured();
+    let needs_path = !config.paths.download_root_configured();
+    let default_root = crate::config::fnos::default_share_root()
+        .map(|path| path.to_string_lossy().to_string())
+        .or_else(|| {
+            state
+                .config
+                .resolved_paths()
+                .ok()
+                .map(|paths| paths.download_root.to_string_lossy().to_string())
+        })
+        .unwrap_or_else(|| "./downloads".to_string());
+    let config_path = state.config.config_path().display().to_string();
     let query = query_params::<AuthQuery>(cx)?;
+    let subtitle = match (needs_path, needs_auth) {
+        (true, true) => "首次使用请确认音乐库存储路径，并设置登录账号和密码。保存后写入配置文件，之后启动直接使用。",
+        (true, false) => "首次使用请确认音乐库存储路径。保存后写入配置文件，之后启动直接使用。",
+        (false, true) => "首次使用请设置登录账号和密码。保存后写入配置文件，之后启动直接使用。",
+        (false, false) => "",
+    };
     let body = format!(
         r#"<div class="auth-brand"><span class="auth-logo">♪</span><div><strong>Flux Music</strong><span>本地音乐工作台</span></div></div>
-<h1>初始化登录</h1>
-<p class="sub">首次使用请设置登录账号和密码。密码至少 8 位，保存后写入配置文件。</p>
+<h1>初始化 Flux Music</h1>
+<p class="sub">{subtitle}</p>
 {flash}
 {form}
-<p class="auth-hint">也可以跳过本页，直接在 <span class="mono">config.toml</span> 的 <span class="mono">[auth]</span> 中填写账号密码后重启应用。</p>"#,
+<p class="auth-hint">也可以跳过本页，直接在 <span class="mono">config.toml</span> 的 <span class="mono">[paths]</span> 与 <span class="mono">[auth]</span> 中填写后重启应用。</p>"#,
+        subtitle = render::esc(subtitle),
         flash = render::flash(query.msg.as_deref(), query.err.as_deref()),
-        form = setup_form(&config.username),
+        form = setup_form(&config, &config_path, &default_root, needs_path, needs_auth),
     );
-    Ok(Html(render::auth_page("初始化登录", &body)))
+    Ok(Html(render::auth_page("初始化", &body)))
 }
 
 #[route(POST "/setup")]
 pub async fn setup(cx: &Cx, Form(form): Form<SetupForm>) -> Result<SeeOther> {
     let state = app(cx);
     let mut config = state.config.snapshot();
-    if config.auth.is_configured() {
+    let needs_auth = !config.auth.is_configured();
+    let needs_path = !config.paths.download_root_configured();
+    if !needs_auth && !needs_path {
         return Ok(see_other("/login"));
     }
-    let username = form.username.trim();
-    if username.is_empty() {
-        return Ok(see_other(format!(
-            "/setup?err={}",
-            encode("登录账号不能为空")
-        )));
+    if !needs_auth && !state.auth.is_session_valid(&session_token(cx)) {
+        return Ok(see_other("/login?next=/setup"));
     }
-    if form.password != form.confirm {
-        return Ok(see_other(format!(
-            "/setup?err={}",
-            encode("两次输入的密码不一致")
-        )));
+
+    if needs_path || !form.download_root.trim().is_empty() {
+        let value = form.download_root.trim();
+        if value.is_empty() {
+            return Ok(see_other(format!(
+                "/setup?err={}",
+                encode("请填写音乐库存储路径")
+            )));
+        }
+        match paths::expand_path(value, state.config.config_dir()) {
+            Ok(path) if path.parent().is_some() => {
+                config.paths.download_root = value.to_string();
+            }
+            Ok(_) => {
+                return Ok(see_other(format!(
+                    "/setup?err={}",
+                    encode("音乐库存储路径不能是根目录")
+                )));
+            }
+            Err(error) => {
+                return Ok(see_other(format!(
+                    "/setup?err={}",
+                    encode(&error.user_message())
+                )));
+            }
+        }
     }
-    if let Some(problem) = AuthConfig::password_problem(&form.password) {
-        return Ok(see_other(format!("/setup?err={}", encode(&problem))));
+
+    if needs_auth {
+        let username = form.username.trim();
+        if username.is_empty() {
+            return Ok(see_other(format!(
+                "/setup?err={}",
+                encode("登录账号不能为空")
+            )));
+        }
+        if form.password != form.confirm {
+            return Ok(see_other(format!(
+                "/setup?err={}",
+                encode("两次输入的密码不一致")
+            )));
+        }
+        if let Some(problem) = AuthConfig::password_problem(&form.password) {
+            return Ok(see_other(format!("/setup?err={}", encode(&problem))));
+        }
+        config.auth.username = username.to_string();
+        config.auth.password = form.password;
     }
-    config.auth.username = username.to_string();
-    config.auth.password = form.password;
+
     if let Err(error) = state.config.replace(config.clone()) {
         return Ok(see_other(format!(
             "/setup?err={}",
             encode(&error.user_message())
         )));
     }
-    let token = state.auth.create_session(&config.auth);
-    set_session_cookie(cx, &token, &config.auth);
+    remember_fnos_setup_state(&state, &config);
+    if needs_auth {
+        let token = state.auth.create_session(&config.auth);
+        set_session_cookie(cx, &token, &config.auth);
+    }
     Ok(see_other("/"))
+}
+
+/// 飞牛包靠 `TRIM_PKGVAR` 下的状态文件决定“应用设置”页的默认值与升级迁移。
+/// 在 Web 完成初始化后顺手同步，避免两处配置不一致；写不进去也不影响启动。
+fn remember_fnos_setup_state(state: &AppState, config: &AppConfig) {
+    if !crate::config::fnos::is_running_on_fnos() {
+        return;
+    }
+    let Some(var_dir) = std::env::var_os("TRIM_PKGVAR").map(std::path::PathBuf::from) else {
+        return;
+    };
+    if config.paths.download_root.trim().is_empty() {
+        return;
+    }
+    let _ = std::fs::write(var_dir.join("music_path"), &config.paths.download_root);
+    let _ = std::fs::write(
+        var_dir.join("config_path"),
+        state.config.config_path().display().to_string(),
+    );
 }
 
 #[route(POST "/logout")]
@@ -383,17 +503,21 @@ impl Layer for AuthLayer {
                 return next.run(cx, body).await;
             }
 
-            let config = self.config.snapshot().auth;
-            if !config.is_configured() {
+            let config = self.config.snapshot();
+            if !config.auth.is_configured() {
                 return Err(see_other(format!("/setup?next={}", encode(&query_next(cx)))).into());
             }
-            if self.auth.is_session_valid(&session_token(cx)) {
-                return next.run(cx, body).await;
+            if !self.auth.is_session_valid(&session_token(cx)) {
+                if is_api_like(path) {
+                    return Err(unauthorized().into());
+                }
+                return Err(see_other(format!("/login?next={}", encode(&query_next(cx)))).into());
             }
-            if is_api_like(path) {
-                return Err(unauthorized().into());
+            // 已登录但还没填存储路径（例如管理员账号先行配置过）时，先完成引导。
+            if config.needs_first_run_setup() {
+                return Err(see_other(format!("/setup?next={}", encode(&query_next(cx)))).into());
             }
-            Err(see_other(format!("/login?next={}", encode(&query_next(cx)))).into())
+            next.run(cx, body).await
         })
     }
 }

@@ -2,7 +2,7 @@
   {
     "stepTitle": "安装 Flux Music",
     "items": [
-      {"type":"tips","helpText":"安装完成后，请在应用中心打开 Flux Music 的“应用设置”，确认配置文件路径和音乐库路径；首次安装建议同时设置管理员账号和至少 8 位密码。保存成功后应用才会启动；启动后可在 Web「系统设置」中编辑完整配置。"}
+      {"type":"tips","helpText":"安装完成后直接打开 Flux Music：首次打开 Web 会进入启动引导页，填写音乐库存储路径与管理员账号密码，保存后写入 config.toml，之后启动直接使用。"}
     ]
   }
 ]

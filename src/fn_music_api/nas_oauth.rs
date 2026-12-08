@@ -1,4 +1,4 @@
-﻿//! 飞牛账号服务（accountsrv）对接。
+//! 飞牛账号服务（accountsrv）对接。
 //!
 //! 官方「飞牛音乐」用飞牛账号一键登录时，走的是 NAS 的账号服务：先用授权码
 //! 换 access token，再用 token 读取用户信息。服务只在 unix 系统上以 unix
@@ -191,7 +191,7 @@ async fn unix_request(
         .map_err(|error| AppError::integration(format!("发送请求失败：{error}")))?;
 
     let mut raw = Vec::new();
-    let read = tokio::time::timeout(
+    tokio::time::timeout(
         std::time::Duration::from_secs(10),
         stream.read_to_end(&mut raw),
     )

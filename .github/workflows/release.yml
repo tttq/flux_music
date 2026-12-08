@@ -67,20 +67,7 @@ jobs:
             raw_asset: flux_music-windows-x86_64.exe
             fnos_platform: ""
             cross: false
-          - os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            binary: flux_music
-            artifact: flux_music-linux-x86_64
-            raw_asset: flux_music-linux-x86_64
-            fnos_platform: x86
-            cross: false
-          - os: ubuntu-22.04
-            target: aarch64-unknown-linux-gnu
-            binary: flux_music
-            artifact: flux_music-linux-aarch64
-            raw_asset: flux_music-linux-aarch64
-            fnos_platform: arm
-            cross: true
+
           - os: macos-15-intel
             target: x86_64-apple-darwin
             binary: flux_music
@@ -201,9 +188,88 @@ jobs:
           path: target/${{ matrix.target }}/release/${{ matrix.binary }}
           if-no-files-found: error
 
+  build-linux:
+    name: Build ${{ matrix.artifact }}
+    needs: [meta]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            binary: flux_music
+            artifact: flux_music-linux-x86_64
+            raw_asset: flux_music-linux-x86_64
+            fnos_platform: x86
+            cross: false
+          - os: ubuntu-22.04
+            target: aarch64-unknown-linux-gnu
+            binary: flux_music
+            artifact: flux_music-linux-aarch64
+            raw_asset: flux_music-linux-aarch64
+            fnos_platform: arm
+            cross: true
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Install ARM64 cross compiler
+        if: matrix.cross
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+      - name: Build release binary
+        shell: bash
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+        run: cargo build --release --locked --target "${{ matrix.target }}"
+      - name: Package Unix tarball
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p package dist
+          cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" "package/${{ matrix.binary }}"
+          cp config.example.toml Readme.md package/
+          [ -f LICENSE ] && cp LICENSE package/ || true
+          cat > package/start.sh <<'EOF'
+          #!/bin/sh
+          cd "$(dirname "$0")"
+          [ -f config.toml ] || cp config.example.toml config.toml
+          exec ./flux_music --config config.toml
+          EOF
+          cat > package/start-background.sh <<'EOF'
+          #!/bin/sh
+          cd "$(dirname "$0")"
+          [ -f config.toml ] || cp config.example.toml config.toml
+          ./flux_music --config config.toml --background
+          EOF
+          chmod +x package/start.sh package/start-background.sh "package/${{ matrix.binary }}"
+          cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" "dist/${{ matrix.raw_asset }}"
+          tar -C package -czf "dist/${{ matrix.artifact }}.tar.gz" .
+      - name: Upload release package
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/
+          if-no-files-found: error
+      - name: Upload raw Linux binary for fnOS
+        uses: actions/upload-artifact@v4
+        with:
+          name: fnos-binary-${{ matrix.fnos_platform }}
+          path: target/${{ matrix.target }}/release/${{ matrix.binary }}
+          if-no-files-found: error
   build-fnos:
     name: Build fnOS ${{ matrix.platform }} FPK
-    needs: [meta, build]
+    needs: [meta, build-linux]
     strategy:
       fail-fast: false
       matrix:

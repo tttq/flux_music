@@ -86,3 +86,20 @@ auto_sync = false
 sync_interval_minutes = 10
 accept_invalid_certs = true
 
+
+[fn_music_server]
+# 飞牛音乐协议兼容层（服务端）。开启后官方「飞牛音乐」手机 App / 桌面客户端
+# 可以直连本服务：在客户端里填 http://<NAS_IP>:3080（或 http://<NAS_IP>:3080/music），
+# 账号密码用上面 [auth] 里的账号密码。
+enabled = true
+# 飞牛账号一键登录（需要 fnOS 账号服务，仅飞牛系统可用）
+nas_oauth = true
+nas_oauth_client_id = "EDDLUH2WLY"
+nas_oauth_client_secret = ""
+nas_accountsrv_socket = "/var/run/trim.accountsrv.sock"
+# 跳转到飞牛登录页使用的 NAS 地址；留空时使用本机 http://127.0.0.1:5666
+nas_base_url = ""
+nas_redirect_uri = ""
+server_name = "Flux Music"
+# 是否强制校验官方客户端的 authx 签名（官方服务端默认不强制）
+verify_signature = false

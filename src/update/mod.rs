@@ -18,7 +18,9 @@ use std::{
 };
 
 use chrono::Local;
+use once_cell::sync::Lazy;
 use parking_lot::RwLock;
+use regex::Regex;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -32,6 +34,68 @@ use crate::{
 pub const DEFAULT_REPOSITORY: &str = "tttq/flux_music";
 /// Checksum manifest uploaded with every release.
 const CHECKSUM_ASSET: &str = "SHA256SUMS";
+
+/// 单次检查的总预算。超过之后必须结束并显示“检查失败”，
+/// 否则设置页会永远停在“检查中”。
+///
+/// 预算要覆盖所有入口：3 个加速节点 + 官方直连 + API 兜底，
+/// 全部超时时约 30 秒。
+const CHECK_BUDGET: Duration = Duration::from_secs(35);
+/// 单个加速节点的尝试上限，避免一个失联节点吃掉整个预算。
+const FEED_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(6);
+/// 单个节点下载安装包的上限（约 20 MB，慢速线路也够用）。
+const ASSET_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// 内置 GitHub 加速节点前缀：拼在 `https://github.com/...` 前面即可代理。
+/// 按顺序尝试，最后一个空前缀表示官方直连兜底。
+const ACCELERATORS: &[&str] = &[
+    "https://gh-proxy.com/",
+    "https://ghfast.top/",
+    "https://ghproxy.net/",
+];
+
+/// A reachable GitHub endpoint: either an accelerator prefix or the direct
+/// `github.com` origin.
+#[derive(Debug, Clone)]
+struct Endpoint {
+    label: String,
+    prefix: String,
+}
+
+impl Endpoint {
+    fn direct() -> Self {
+        Self {
+            label: "GitHub 直连".to_string(),
+            prefix: String::new(),
+        }
+    }
+
+    fn proxied(prefix: &str) -> Self {
+        Self {
+            label: prefix.trim_end_matches('/').to_string(),
+            prefix: prefix.to_string(),
+        }
+    }
+
+    fn join(&self, url: &str) -> String {
+        if self.prefix.is_empty() {
+            url.to_string()
+        } else {
+            format!("{}{}", self.prefix, url)
+        }
+    }
+}
+
+/// 发布页 Atom feed：只包含已发布版本的 tag，不需要 GitHub API token，
+/// 也不会像 API 那样被共享出口 IP 触发频率限制。
+static FEED_ENTRY: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?s)<entry>(.*?)</entry>").unwrap());
+static FEED_ID: Lazy<Regex> = Lazy::new(|| Regex::new(r"<id>([^<]*)</id>").unwrap());
+static FEED_LINK: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r#"<link rel="alternate" type="text/html" href="([^"]+)""#).unwrap());
+static FEED_UPDATED: Lazy<Regex> = Lazy::new(|| Regex::new(r"<updated>([^<]*)</updated>").unwrap());
+static FEED_CONTENT: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r#"(?s)<content type="html">(.*?)</content>"#).unwrap());
+static HTML_TAG: Lazy<Regex> = Lazy::new(|| Regex::new(r"<[^>]+>").unwrap());
 
 /// A dotted version number with an optional pre-release suffix.
 ///
@@ -257,6 +321,123 @@ struct GithubAsset {
     size: u64,
 }
 
+/// 解析 `releases.atom`，取第一条带版本号的 entry。
+///
+/// feed 里没有资产列表，因此安装包地址由 `tag + asset_name()` 拼出来；
+/// 说明文字是转义过的 HTML，这里还原成纯文本供设置页直接展示。
+fn parse_feed_release(repo: &str, xml: &str) -> Option<Release> {
+    for entry in FEED_ENTRY.captures_iter(xml) {
+        let body = entry.get(1).map(|value| value.as_str()).unwrap_or_default();
+        let Some(id) = FEED_ID.captures(body).and_then(|c| c.get(1)) else {
+            continue;
+        };
+        let tag = id
+            .as_str()
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        let Some(version) = Version::parse(&tag) else {
+            continue;
+        };
+        let html_url = FEED_LINK
+            .captures(body)
+            .and_then(|c| c.get(1))
+            .map(|value| value.as_str().to_string())
+            .unwrap_or_default();
+        let published_at = FEED_UPDATED
+            .captures(body)
+            .and_then(|c| c.get(1))
+            .map(|value| value.as_str().to_string());
+        let notes = FEED_CONTENT
+            .captures(body)
+            .and_then(|c| c.get(1))
+            .map(|value| html_to_text(value.as_str()))
+            .unwrap_or_default();
+        let asset = asset_name().map(|name| ReleaseAsset {
+            url: format!("https://github.com/{repo}/releases/download/{tag}/{name}"),
+            name,
+            size: 0,
+        });
+        let checksum_url = Some(format!(
+            "https://github.com/{repo}/releases/download/{tag}/{CHECKSUM_ASSET}"
+        ));
+        return Some(Release {
+            tag,
+            version,
+            notes,
+            html_url,
+            published_at,
+            asset,
+            checksum_url,
+        });
+    }
+    None
+}
+
+/// 把 feed 里的 HTML 片段变成可直接放进 `<pre>` 的纯文本。
+///
+/// feed 里的正文整体被实体转义（`&lt;p&gt;`），所以要先还原实体，再换行、
+/// 去标签，否则会原样留下 HTML 源码。
+fn html_to_text(html: &str) -> String {
+    let unescaped = html
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&");
+    let with_breaks = unescaped
+        .replace("<br />", "\n")
+        .replace("<br/>", "\n")
+        .replace("<br>", "\n")
+        .replace("</p>", "\n")
+        .replace("</li>", "\n")
+        .replace("</h1>", "\n")
+        .replace("</h2>", "\n")
+        .replace("</h3>", "\n");
+    let stripped = HTML_TAG.replace_all(&with_breaks, "");
+    stripped
+        .lines()
+        .map(|line| line.trim_end())
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
+/// 保证 `busy` 一定复位，避免异常路径把更新检查永久锁死。
+struct BusyGuard<'a>(&'a AtomicBool);
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, AtomicOrdering::SeqCst);
+    }
+}
+
+/// 检查任务专用守卫：请求被浏览器/反向代理中断时 future 会被直接丢弃，
+/// 这时 `fail()` 不会执行，状态会永远停在“检查中”。Drop 里把未完成的
+/// 检查改成“检查失败”，用户下次进入设置页能看到可重试的提示。
+struct CheckGuard<'a> {
+    busy: &'a AtomicBool,
+    status: &'a RwLock<UpdateStatus>,
+}
+
+impl Drop for CheckGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut status = self.status.write();
+            if status.stage == UpdateStage::Checking {
+                status.stage = UpdateStage::Failed;
+                status.message = "更新检查被中断，请重试".to_string();
+                status.checked_at = Some(Local::now().format("%Y-%m-%d %H:%M:%S").to_string());
+            }
+        }
+        self.busy.store(false, AtomicOrdering::SeqCst);
+    }
+}
+
 /// Service that owns the check state, the background poller and the installer.
 pub struct UpdateService {
     config: Arc<ConfigManager>,
@@ -281,9 +462,12 @@ impl std::fmt::Debug for UpdateService {
 impl UpdateService {
     pub fn new(config: Arc<ConfigManager>, data_dir: PathBuf) -> Result<Self> {
         let network = config.snapshot().network;
+        // 不设置整体超时：安装包有 20 MB 左右，15 秒总超时会让自动更新
+        // 永远下载不完。元数据请求由调用处的 tokio timeout 限制，下载则
+        // 只看“多久没收到数据”。
         let mut builder = reqwest::Client::builder()
-            .timeout(Duration::from_secs(network.request_timeout.clamp(10, 300)))
             .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(40))
             .user_agent(format!("flux-music/{APP_VERSION}"))
             .redirect(reqwest::redirect::Policy::limited(8));
         if !network.proxy.trim().is_empty() {
@@ -314,19 +498,55 @@ impl UpdateService {
         self.supported
     }
 
+    /// 依次尝试的 GitHub 入口：默认先走加速节点，最后官方直连。
+    /// 配置里填了前缀就只用自己的前缀；填 `direct` 可关闭加速。
+    fn endpoints(&self) -> Vec<Endpoint> {
+        let configured = self.config.snapshot().update.accelerator;
+        let trimmed = configured.trim();
+        let mut list = Vec::new();
+        if trimmed.is_empty() {
+            list.extend(ACCELERATORS.iter().map(|prefix| Endpoint::proxied(prefix)));
+        } else if !matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "direct" | "github" | "off" | "-"
+        ) {
+            let base = if trimmed.ends_with('/') {
+                trimmed.to_string()
+            } else {
+                format!("{trimmed}/")
+            };
+            list.push(Endpoint::proxied(&base));
+        }
+        list.push(Endpoint::direct());
+        list
+    }
+
     /// Checks the newest GitHub release and updates the cached status.
     pub async fn check(&self) -> Result<UpdateStatus> {
         if self.busy.swap(true, AtomicOrdering::SeqCst) {
             return Err(AppError::bad_request("已有更新任务正在进行，请稍候"));
         }
-        self.set_stage(UpdateStage::Checking, "正在检查 GitHub 最新版本…");
-        let result = self.fetch_latest().await;
-        self.busy.store(false, AtomicOrdering::SeqCst);
+        // 无论成功、失败、panic 还是请求中途被取消，都要复位 busy；
+        // 被取消时还要把“检查中”改为失败，避免设置页永久卡住。
+        let _guard = CheckGuard {
+            busy: &self.busy,
+            status: &self.status,
+        };
+        self.set_stage(UpdateStage::Checking, "正在检查最新版本…");
+        let result = tokio::time::timeout(CHECK_BUDGET, self.fetch_latest()).await;
         match result {
-            Ok(status) => Ok(status),
-            Err(error) => {
+            Ok(Ok(status)) => Ok(status),
+            Ok(Err(error)) => {
                 self.fail(error.user_message());
                 Err(error)
+            }
+            Err(_) => {
+                let message = format!(
+                    "检查超时（{} 秒内没有完成），请检查网络或代理设置后重试",
+                    CHECK_BUDGET.as_secs()
+                );
+                self.fail(message.clone());
+                Err(AppError::integration(message))
             }
         }
     }
@@ -341,20 +561,17 @@ impl UpdateService {
         if self.busy.swap(true, AtomicOrdering::SeqCst) {
             return Err(AppError::bad_request("已有更新任务正在进行，请稍候"));
         }
+        let _guard = BusyGuard(&self.busy);
         let release = self.release.read().clone();
         let Some(release) = release else {
-            self.busy.store(false, AtomicOrdering::SeqCst);
             return Err(AppError::bad_request("请先检查更新，确认有新版本后再安装"));
         };
         if release.asset.is_none() {
-            self.busy.store(false, AtomicOrdering::SeqCst);
             return Err(AppError::unsupported(
                 "该版本没有发布当前平台的安装包，请到发布页手动下载",
             ));
         }
-        let result = self.download_and_apply(&release).await;
-        self.busy.store(false, AtomicOrdering::SeqCst);
-        match result {
+        match self.download_and_apply(&release).await {
             Ok(()) => Ok(()),
             Err(error) => {
                 self.fail(error.user_message());
@@ -392,6 +609,7 @@ impl UpdateService {
         });
     }
 
+    /// 先读 Atom feed（加速节点优先），再退回 GitHub API 直连。
     async fn fetch_latest(&self) -> Result<UpdateStatus> {
         let configured = self.config.snapshot().update.github_repo;
         let repo = if configured.trim().is_empty() {
@@ -399,23 +617,95 @@ impl UpdateService {
         } else {
             configured.trim().to_string()
         };
-        let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+        let mut errors = Vec::new();
+        match self.fetch_feed(&repo).await {
+            Ok(release) => return self.apply_release(release),
+            Err(error) => errors.push(format!("发布页：{}", error.user_message())),
+        }
+        match self.fetch_api(&repo).await {
+            Ok(release) => return self.apply_release(release),
+            Err(error) => errors.push(format!("GitHub API：{}", error.user_message())),
+        }
+        Err(AppError::integration(format!(
+            "检查更新失败：{}",
+            errors.join("；")
+        )))
+    }
+
+    /// Reads `releases.atom` through every configured endpoint.  The feed only
+    /// carries tags and notes, so asset URLs are rebuilt from the tag.
+    async fn fetch_feed(&self, repo: &str) -> Result<Release> {
+        let url = format!("https://github.com/{repo}/releases.atom");
+        let mut errors = Vec::new();
+        for endpoint in self.endpoints() {
+            self.set_stage(
+                UpdateStage::Checking,
+                format!("正在通过{}检查最新版本…", endpoint.label),
+            );
+            let attempt = tokio::time::timeout(
+                FEED_ATTEMPT_TIMEOUT,
+                self.fetch_feed_once(&endpoint, &url, repo),
+            )
+            .await;
+            match attempt {
+                Ok(Ok(release)) => {
+                    tracing::info!(endpoint = %endpoint.label, tag = %release.tag, "发布页检查成功");
+                    return Ok(release);
+                }
+                Ok(Err(error)) => {
+                    errors.push(format!("{}：{}", endpoint.label, error.user_message()))
+                }
+                Err(_) => errors.push(format!("{}：超时", endpoint.label)),
+            }
+            tracing::debug!(endpoint = %endpoint.label, "加速节点不可用，尝试下一个入口");
+        }
+        Err(AppError::integration(errors.join("；")))
+    }
+
+    async fn fetch_feed_once(&self, endpoint: &Endpoint, url: &str, repo: &str) -> Result<Release> {
         let response = self
             .client
-            .get(&url)
-            .header("Accept", "application/vnd.github+json")
+            .get(endpoint.join(url))
+            .header(reqwest::header::ACCEPT, "application/atom+xml")
             .send()
             .await
-            .map_err(|error| AppError::integration(format!("访问 GitHub 失败：{error}")))?;
-        let code = response.status();
-        if code == reqwest::StatusCode::NOT_FOUND {
-            *self.release.write() = None;
-            return Ok(self.commit_status(
-                UpdateStage::UpToDate,
-                None,
-                "GitHub 上还没有发布版本".to_string(),
-            ));
+            .map_err(|error| {
+                tracing::debug!(endpoint = %endpoint.label, %error, "发布页请求失败");
+                AppError::integration("连接失败")
+            })?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(AppError::integration(format!("HTTP {}", status.as_u16())));
         }
+        let body = response.text().await.map_err(|error| {
+            tracing::debug!(endpoint = %endpoint.label, %error, "读取发布页失败");
+            AppError::integration("读取响应失败")
+        })?;
+        parse_feed_release(repo, &body).ok_or_else(|| AppError::integration("发布页内容无法解析"))
+    }
+
+    /// Last resort: the GitHub REST API.  Kept because some networks can reach
+    /// `api.github.com` while `github.com` pages are blocked.
+    async fn fetch_api(&self, repo: &str) -> Result<Release> {
+        let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+        self.set_stage(
+            UpdateStage::Checking,
+            "加速渠道不可用，正在直连 GitHub API…",
+        );
+        let response = tokio::time::timeout(
+            FEED_ATTEMPT_TIMEOUT,
+            self.client
+                .get(&url)
+                .header("Accept", "application/vnd.github+json")
+                .send(),
+        )
+        .await
+        .map_err(|_| AppError::integration("超时"))?
+        .map_err(|error| {
+            tracing::debug!(%error, "GitHub API 请求失败");
+            AppError::integration("连接失败")
+        })?;
+        let code = response.status();
         if code == reqwest::StatusCode::FORBIDDEN {
             return Err(AppError::integration(
                 "GitHub 拒绝了请求（可能触发了频率限制），请稍后再试",
@@ -437,8 +727,6 @@ impl UpdateService {
                 payload.tag_name
             )));
         };
-        let current = Version::parse(APP_VERSION)
-            .ok_or_else(|| AppError::internal(format!("无法解析当前版本号：{APP_VERSION}")))?;
         let wanted = asset_name();
         let asset = wanted.as_ref().and_then(|name| {
             payload
@@ -456,16 +744,21 @@ impl UpdateService {
             .iter()
             .find(|asset| asset.name == CHECKSUM_ASSET)
             .map(|asset| asset.browser_download_url.clone());
-        let release = Release {
+        Ok(Release {
             tag: payload.tag_name.clone(),
-            version: latest.clone(),
+            version: latest,
             notes: payload.body.unwrap_or_default(),
             html_url: payload.html_url.clone().unwrap_or_default(),
             published_at: payload.published_at.clone(),
             asset,
             checksum_url,
-        };
+        })
+    }
 
+    fn apply_release(&self, release: Release) -> Result<UpdateStatus> {
+        let latest = release.version.clone();
+        let current = Version::parse(APP_VERSION)
+            .ok_or_else(|| AppError::internal(format!("无法解析当前版本号：{APP_VERSION}")))?;
         if latest <= current {
             *self.release.write() = None;
             return Ok(self.commit_status(
@@ -529,45 +822,54 @@ impl UpdateService {
             .ok_or_else(|| AppError::unsupported("该版本没有当前平台的安装包"))?;
         let directory = self.data_dir.join("updates");
         std::fs::create_dir_all(&directory)?;
-        self.set_stage(
-            UpdateStage::Downloading,
-            format!("正在下载 {}（{}）…", asset.name, human_size(asset.size)),
-        );
-        tracing::info!(asset = %asset.name, url = %asset.url, "开始下载新版本");
-        let response = self
-            .client
-            .get(&asset.url)
-            .send()
-            .await
-            .map_err(|error| AppError::integration(format!("下载安装包失败：{error}")))?;
-        if !response.status().is_success() {
-            return Err(AppError::integration(format!(
-                "下载安装包失败：HTTP {}",
-                response.status().as_u16()
-            )));
-        }
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|error| AppError::integration(format!("读取安装包失败：{error}")))?;
-        if bytes.len() < 1024 {
-            return Err(AppError::integration("下载的安装包内容异常（文件过小）"));
-        }
-        if let Some(expected) = self.expected_checksum(release, &asset.name).await? {
-            let actual = sha256_hex(&bytes);
-            if actual != expected {
-                return Err(AppError::integration(
-                    "安装包校验失败，SHA256 与发布清单不一致，已取消更新",
-                ));
-            }
-        }
         let file_name = if cfg!(windows) {
             "flux_music.new.exe"
         } else {
             "flux_music.new"
         };
         let staged = directory.join(file_name);
-        std::fs::write(&staged, &bytes)?;
+        tracing::info!(asset = %asset.name, url = %asset.url, "开始下载新版本");
+        let mut errors = Vec::new();
+        let mut via = None;
+        for endpoint in self.endpoints() {
+            self.set_stage(
+                UpdateStage::Downloading,
+                format!("正在通过{}下载 {}…", endpoint.label, asset.name),
+            );
+            let attempt = tokio::time::timeout(
+                ASSET_ATTEMPT_TIMEOUT,
+                self.stream_asset(&endpoint, asset, &staged),
+            )
+            .await;
+            match attempt {
+                Ok(Ok(())) => {
+                    via = Some(endpoint.label.clone());
+                    break;
+                }
+                Ok(Err(error)) => {
+                    errors.push(format!("{}：{}", endpoint.label, error.user_message()));
+                }
+                Err(_) => errors.push(format!("{}：超时", endpoint.label)),
+            }
+            let _ = std::fs::remove_file(&staged);
+        }
+        let Some(via) = via else {
+            return Err(AppError::integration(format!(
+                "下载安装包失败：{}",
+                errors.join("；")
+            )));
+        };
+        tracing::info!(%via, file = %staged.display(), "安装包下载完成，开始校验");
+        if let Some(expected) = self.expected_checksum(release, &asset.name).await? {
+            let bytes = std::fs::read(&staged)?;
+            let actual = sha256_hex(&bytes);
+            if actual != expected {
+                let _ = std::fs::remove_file(&staged);
+                return Err(AppError::integration(
+                    "安装包校验失败，SHA256 与发布清单不一致，已取消更新",
+                ));
+            }
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -579,29 +881,95 @@ impl UpdateService {
         Ok(())
     }
 
+    /// 从指定入口流式下载安装包，边写盘边更新“已下载/总大小”提示。
+    async fn stream_asset(
+        &self,
+        endpoint: &Endpoint,
+        asset: &ReleaseAsset,
+        staged: &Path,
+    ) -> Result<()> {
+        use tokio::io::AsyncWriteExt;
+
+        let target = endpoint.join(&asset.url);
+        let mut response = self
+            .client
+            .get(&target)
+            .send()
+            .await
+            .map_err(|error| AppError::integration(format!("下载安装包失败：{error}")))?;
+        if !response.status().is_success() {
+            return Err(AppError::integration(format!(
+                "HTTP {}",
+                response.status().as_u16()
+            )));
+        }
+        let total = response.content_length().unwrap_or(asset.size);
+        let mut file = tokio::fs::File::create(staged).await?;
+        let mut downloaded: u64 = 0;
+        let mut last_report = std::time::Instant::now();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|error| AppError::integration(format!("读取安装包失败：{error}")))?
+        {
+            file.write_all(&chunk).await?;
+            downloaded += chunk.len() as u64;
+            if last_report.elapsed() >= Duration::from_millis(500) {
+                self.set_stage(
+                    UpdateStage::Downloading,
+                    format!(
+                        "正在通过{}下载 {}（{} / {}）…",
+                        endpoint.label,
+                        asset.name,
+                        human_size(downloaded),
+                        human_size(total)
+                    ),
+                );
+                last_report = std::time::Instant::now();
+            }
+        }
+        file.flush().await?;
+        drop(file);
+        if downloaded < 1024 {
+            return Err(AppError::integration("安装包内容异常（文件过小）"));
+        }
+        if total > 0 && downloaded != total {
+            return Err(AppError::integration(format!(
+                "安装包不完整（{} / {}）",
+                human_size(downloaded),
+                human_size(total)
+            )));
+        }
+        Ok(())
+    }
+
     async fn expected_checksum(&self, release: &Release, name: &str) -> Result<Option<String>> {
         let Some(url) = release.checksum_url.as_deref() else {
             tracing::warn!("发布中没有 SHA256SUMS，跳过安装包校验");
             return Ok(None);
         };
-        let manifest = match self.client.get(url).send().await {
-            Ok(response) if response.status().is_success() => match response.text().await {
-                Ok(text) => text,
-                Err(error) => {
-                    tracing::warn!(%error, "读取 SHA256SUMS 失败，跳过安装包校验");
-                    return Ok(None);
+        for endpoint in self.endpoints() {
+            let target = endpoint.join(url);
+            let attempt = tokio::time::timeout(FEED_ATTEMPT_TIMEOUT, async {
+                let response = self.client.get(&target).send().await?;
+                if !response.status().is_success() {
+                    return Ok::<Option<String>, reqwest::Error>(None);
                 }
-            },
-            Ok(response) => {
-                tracing::warn!(status = %response.status(), "下载 SHA256SUMS 失败，跳过安装包校验");
-                return Ok(None);
+                let text = response.text().await?;
+                Ok(checksum_for(&text, name))
+            })
+            .await;
+            match attempt {
+                Ok(Ok(Some(sum))) => return Ok(Some(sum)),
+                Ok(Ok(None)) => continue,
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, endpoint = %endpoint.label, "读取 SHA256SUMS 失败")
+                }
+                Err(_) => tracing::warn!(endpoint = %endpoint.label, "读取 SHA256SUMS 超时"),
             }
-            Err(error) => {
-                tracing::warn!(%error, "下载 SHA256SUMS 失败，跳过安装包校验");
-                return Ok(None);
-            }
-        };
-        Ok(checksum_for(&manifest, name))
+        }
+        tracing::warn!("无法获取 SHA256SUMS，跳过安装包校验");
+        Ok(None)
     }
 
     /// Writes the new binary next to the running executable and schedules a
@@ -891,6 +1259,72 @@ mod tests {
         assert_eq!(
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn parses_atom_feed_release() {
+        let feed = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <updated>2026-12-07T13:07:19Z</updated>
+  <entry>
+    <id>tag:github.com,2008:Repository/1484173422/v1.0.3</id>
+    <updated>2026-12-07T13:17:49Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/tttq/flux_music/releases/tag/v1.0.3"/>
+    <title>Flux Music 1.0.3</title>
+    <content type="html">&lt;p&gt;新增&amp;按钮&lt;/p&gt;</content>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/1484173422/v1.0.2</id>
+    <link rel="alternate" type="text/html" href="https://github.com/tttq/flux_music/releases/tag/v1.0.2"/>
+    <content type="html">&lt;p&gt;old&lt;/p&gt;</content>
+  </entry>
+</feed>"#;
+        let release = parse_feed_release("tttq/flux_music", feed).expect("release");
+        assert_eq!(release.tag, "v1.0.3");
+        assert_eq!(release.version.core(), "1.0.3");
+        assert_eq!(
+            release.html_url,
+            "https://github.com/tttq/flux_music/releases/tag/v1.0.3"
+        );
+        assert_eq!(release.notes, "新增&按钮");
+        assert_eq!(
+            release.published_at.as_deref(),
+            Some("2026-12-07T13:17:49Z")
+        );
+        let asset = release.asset.expect("asset url built from tag");
+        assert!(asset.name.starts_with("flux_music-"));
+        assert_eq!(
+            asset.url,
+            format!(
+                "https://github.com/tttq/flux_music/releases/download/v1.0.3/{}",
+                asset.name
+            )
+        );
+        assert_eq!(
+            release.checksum_url.as_deref(),
+            Some("https://github.com/tttq/flux_music/releases/download/v1.0.3/SHA256SUMS")
+        );
+    }
+
+    #[test]
+    fn html_notes_become_plain_text() {
+        let html = "<p>第一行<br />第二行</p><ul><li>条目 &quot;一&quot;</li></ul>";
+        let text = html_to_text(html);
+        assert_eq!(text, "第一行\n第二行\n条目 \"一\"");
+        assert!(!text.contains('<'));
+    }
+
+    #[test]
+    fn accelerator_prefixes_are_pure_concatenation() {
+        let endpoint = Endpoint::proxied("https://gh-proxy.com/");
+        assert_eq!(
+            endpoint.join("https://github.com/a/b/releases.atom"),
+            "https://gh-proxy.com/https://github.com/a/b/releases.atom"
+        );
+        assert_eq!(
+            Endpoint::direct().join("https://github.com/a"),
+            "https://github.com/a"
         );
     }
 }

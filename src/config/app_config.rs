@@ -310,6 +310,10 @@ pub struct UpdateConfig {
     pub check_interval_hours: u64,
     /// Repository publishing the installers, `owner/name`.
     pub github_repo: String,
+    /// Optional GitHub accelerator prefix, for example
+    /// `https://gh-proxy.com/`.  Empty means the built-in list is used and the
+    /// official `github.com` origin is always tried last.
+    pub accelerator: String,
 }
 
 impl Default for UpdateConfig {
@@ -319,6 +323,7 @@ impl Default for UpdateConfig {
             auto_update: false,
             check_interval_hours: 6,
             github_repo: crate::update::DEFAULT_REPOSITORY.to_string(),
+            accelerator: String::new(),
         }
     }
 }

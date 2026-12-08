@@ -52,9 +52,9 @@ fn update_card(state: &AppState) -> String {
         .map(|time| format!("上次检查：{time}"))
         .unwrap_or_else(|| "尚未检查更新".to_string());
     let hint = if status.supported {
-        "开启自动更新后，后台检查到更高版本会直接下载、校验并替换程序，随后自动重启（服务约中断 1 分钟）。"
+        "更新检查和安装包默认先走国内加速节点，全部失败后才直连 GitHub。开启自动更新后，后台检查到更高版本会直接下载、校验并替换程序，随后自动重启（服务约中断 1 分钟）。"
     } else {
-        "飞牛 fnOS、Docker 等由平台管理的部署不支持进程内自更新，请下载新安装包或拉取新镜像。"
+        "更新检查和安装包默认先走国内加速节点，全部失败后才直连 GitHub。飞牛 fnOS、Docker 等由平台管理的部署不支持进程内自更新，请下载新安装包或拉取新镜像。"
     };
     let install_disabled = if status.can_install() {
         ""
@@ -97,6 +97,7 @@ fn update_card(state: &AppState) -> String {
       <div><label class="field">自动更新（后台安装）</label>{auto_update}</div>
       <div><label class="field">检查间隔（小时）</label><input type="number" name="check_interval_hours" min="1" max="168" value="{interval}"></div>
       <div><label class="field">GitHub 仓库</label><input type="text" name="github_repo" value="{repo}" placeholder="tttq/flux_music"></div>
+      <div><label class="field">加速渠道前缀</label><input type="text" name="accelerator" value="{accelerator}" placeholder="留空自动，如 https://gh-proxy.com/"></div>
     </div>
     <div class="actions" style="margin-top:14px"><button class="btn primary" type="submit">保存更新设置</button></div>
     <p class="muted small" style="margin:10px 0 0">{hint}</p>
@@ -114,6 +115,7 @@ fn update_card(state: &AppState) -> String {
         auto_update = yes_no("auto_update", cfg.auto_update),
         interval = cfg.check_interval_hours,
         repo = render::attr(&cfg.github_repo),
+        accelerator = render::attr(&cfg.accelerator),
         hint = render::esc(hint),
     )
 }
@@ -791,6 +793,7 @@ pub struct UpdateForm {
     pub auto_update: Option<String>,
     pub check_interval_hours: Option<u64>,
     pub github_repo: Option<String>,
+    pub accelerator: Option<String>,
 }
 
 /// Saves the `[update]` section.  Enabling automatic updates also triggers an
@@ -808,13 +811,17 @@ pub async fn save_update(cx: &Cx, Form(form): Form<UpdateForm>) -> Result<SeeOth
     if let Some(value) = form.check_interval_hours {
         cfg.update.check_interval_hours = value.clamp(1, 168);
     }
-    if let Some(value) = form
-        .github_repo
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-    {
-        cfg.update.github_repo = value;
+    if let Some(value) = form.github_repo {
+        let value = value.trim().to_string();
+        if !value.is_empty() {
+            cfg.update.github_repo = value;
+        }
     }
+    // 表单里的空值会被解析成 `None`，这里统一按“清空 = 用内置加速列表”处理。
+    cfg.update.accelerator = form
+        .accelerator
+        .map(|value| value.trim().to_string())
+        .unwrap_or_default();
     let auto_update = cfg.update.auto_update;
     match state.config.replace(cfg) {
         Ok(_) => {

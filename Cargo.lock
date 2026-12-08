@@ -815,7 +815,7 @@ dependencies = [
 
 [[package]]
 name = "flux-music"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "aes-gcm",
  "async-trait",

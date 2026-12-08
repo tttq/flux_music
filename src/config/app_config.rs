@@ -30,6 +30,9 @@ pub struct AppConfig {
     /// Music mirrors its local playlists through fnOS Music's own API instead
     /// of relying on the media server to scan `.m3u` files.
     pub fn_music: FnMusicConfig,
+    /// Serves the fnOS Music protocol so the official mobile/desktop client
+    /// can talk to Flux Music instead of the built-in fnOS Music app.
+    pub fn_music_server: FnMusicServerConfig,
 }
 
 impl Default for AppConfig {
@@ -54,6 +57,7 @@ impl Default for AppConfig {
             network: NetworkConfig::default(),
             update: UpdateConfig::default(),
             fn_music: FnMusicConfig::default(),
+            fn_music_server: FnMusicServerConfig::default(),
         }
     }
 }
@@ -380,6 +384,98 @@ impl FnMusicConfig {
             && !self.effective_host_url().is_empty()
             && !self.username.trim().is_empty()
             && !self.password.is_empty()
+    }
+}
+
+/// 飞牛音乐协议兼容层（服务端）的配置。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct FnMusicServerConfig {
+    /// 是否开启兼容层。关闭后 `/api/v1/**` 不再响应。
+    pub enabled: bool,
+    /// 是否允许用飞牛账号一键登录（需要 fnOS 的账号服务）。
+    pub nas_oauth: bool,
+    /// 飞牛账号服务的 client id，官方飞牛音乐用的是 `EDDLUH2WLY`。
+    pub nas_oauth_client_id: String,
+    /// 飞牛账号服务的 client secret。官方客户端未内置密钥，留空即可。
+    pub nas_oauth_client_secret: String,
+    /// 飞牛账号服务的 unix socket 路径。
+    pub nas_accountsrv_socket: String,
+    /// 跳转到飞牛登录页时使用的 NAS 地址，例如 `http://192.168.1.10:5666`。
+    pub nas_base_url: String,
+    /// OAuth 回调地址。留空时按 `nas_base_url` + `/music/oauth/result` 生成。
+    pub nas_redirect_uri: String,
+    /// 兼容层对外展示的服务器名。
+    pub server_name: String,
+    /// 是否校验官方客户端的 `authx` 签名。默认不校验，官方服务端同样默认不强制。
+    pub verify_signature: bool,
+}
+
+impl Default for FnMusicServerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            nas_oauth: true,
+            nas_oauth_client_id: crate::fn_music_api::nas_oauth::DEFAULT_CLIENT_ID.to_string(),
+            nas_oauth_client_secret: String::new(),
+            nas_accountsrv_socket: crate::fn_music_api::nas_oauth::DEFAULT_ACCOUNTSRV_SOCKET
+                .to_string(),
+            nas_base_url: String::new(),
+            nas_redirect_uri: String::new(),
+            server_name: "Flux Music".to_string(),
+            verify_signature: false,
+        }
+    }
+}
+
+impl FnMusicServerConfig {
+    /// 是否启用飞牛账号一键登录。只有在飞牛系统上且账号服务可用时才有效。
+    pub fn nas_oauth_enabled(&self) -> bool {
+        self.enabled && self.nas_oauth && crate::config::fnos::is_running_on_fnos()
+    }
+
+    pub fn nas_oauth_client_id(&self) -> String {
+        let value = self.nas_oauth_client_id.trim();
+        if value.is_empty() {
+            crate::fn_music_api::nas_oauth::DEFAULT_CLIENT_ID.to_string()
+        } else {
+            value.to_string()
+        }
+    }
+
+    pub fn nas_oauth_client_secret(&self) -> String {
+        self.nas_oauth_client_secret.trim().to_string()
+    }
+
+    /// 飞牛登录页地址。未配置时使用本机的 5666 端口。
+    pub fn nas_base_url(&self) -> String {
+        let value = self.nas_base_url.trim();
+        if value.is_empty() {
+            crate::config::fnos::default_music_url()
+                .unwrap_or("http://127.0.0.1:5666")
+                .trim_end_matches('/')
+                .to_string()
+        } else {
+            value.trim_end_matches('/').to_string()
+        }
+    }
+
+    /// OAuth 回调地址。
+    pub fn nas_redirect_uri(&self) -> String {
+        let value = self.nas_redirect_uri.trim();
+        if value.is_empty() {
+            format!("{}/music/oauth/result", self.nas_base_url())
+        } else {
+            value.to_string()
+        }
+    }
+
+    /// 兼容层的服务器标识，保持稳定。
+    pub fn server_guid(&self) -> String {
+        crate::fn_music_api::protocol::md5_hex(&format!(
+            "flux-music-server:{}",
+            self.server_name.trim()
+        ))
     }
 }
 

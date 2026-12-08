@@ -18,7 +18,7 @@ use crate::app::AppState;
 
 pub fn router(state: AppState) -> Router {
     let auth_layer = auth::AuthLayer::new(state.config.clone(), state.auth.clone());
-    Router::builder()
+    let builder = Router::builder()
         .with(state)
         .route(auth::login_page)
         .route(auth::login)
@@ -107,7 +107,10 @@ pub fn router(state: AppState) -> Router {
         .route(api::cron_preview)
         .route(api::search_api)
         .route(api::providers_api)
-        .route(api::update_api)
+        .route(api::update_api);
+    // 飞牛音乐协议兼容层：官方客户端直连 `/api/v1/**`。
+    let builder = crate::fn_music_api::register(builder);
+    builder
         // CookieLayer 必须最后注册：同一路径下后注册的层在最外层，
         // 这样鉴权层返回重定向时也能写入/清除 Cookie。
         .layer(auth_layer)

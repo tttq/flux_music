@@ -71,6 +71,14 @@ impl MusicIndex {
         self.entries.read().values().map(Vec::len).sum()
     }
 
+    /// 全部索引条目（内存快照）。
+    ///
+    /// 飞牛音乐兼容层需要在每个请求里按专辑、艺术家分组，因此直接取内存
+    /// 快照，避免每次请求都扫一遍数据库。
+    pub fn all_entries(&self) -> Vec<MusicIndexEntry> {
+        self.entries.read().values().flatten().cloned().collect()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.count() == 0
     }

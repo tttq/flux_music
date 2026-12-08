@@ -22,6 +22,7 @@ Flux Music 是一个用 Rust + Topcoat 构建的音乐批量下载与歌单管�
 - **音乐索引维护**：系统设置支持「清除音乐索引」「扫描并重构音乐索引」「立即同步歌单文件」。清除不删除音频、歌单或任务；重构会递归扫描下载根目录并按标签重建索引。
 - **分片下载**：服务器支持 HTTP Range 时，新下载会拆成最多 4 片并行获取，完成后按顺序合并；服务器忽略 Range 时自动回退单流，旧 `.part` 文件仍可断点续传。
 - **fnOS 首次启动引导**：新安装的飞牛 FPK 不再要求先去「应用设置」保存。直接打开 Web 即进入 `/setup` 引导页，填写音乐库存储路径与管理员账号密码，保存后写入应用实际加载的 `config.toml`；该文件已有存储路径和账号密码时跳过引导。飞牛「应用设置」只保留配置文件路径，存储路径与账号密码在 Web 启动引导或登录后的「系统设置」中修改。
+- **飞牛音乐协议兼容层（服务端）**：内置官方「飞牛音乐」(`/api/v1/**`) 协议，可用官方手机 App / 桌面客户端直连本服务——在客户端里填 `http://<本机地址>:3080`（或 `http://<本机地址>:3080/music`），账号密码用本应用 `[auth]` 里的账号密码。支持曲库/专辑/艺术家浏览、搜索、歌单增删改、收藏、播放历史、音频流（支持 Range）与临时令牌；飞牛系统上还可开启「飞牛账号一键登录」。详见 [飞牛音乐协议兼容层](#飞牛音乐协议兼容层)。
 - **本地优先**：SQLite 存储，路径、数据库、缓存、日志全部可配置。
 
 下载完成后只写入音乐库或缓存，不再调用外部媒体库或通知服务；媒体库兼容通过标准目录、标签和 M3U 完成。
@@ -200,6 +201,61 @@ Release 产物包括 `flux_music-windows-x86_64.zip`、`flux_music-linux-x86_64.
 
 旧的 `deploy/fpk/` 是 Docker 镜像壳，保留作历史参考；新部署请使用 `deploy/fnos/` 或 Docker Compose。
 
+## 飞牛音乐协议兼容层
+
+官方「飞牛音乐」的手机 App 与桌面客户端都是**直连 HTTP API 的原生客户端**：用户在客户端里填写服务器地址、账号和密码即可连接，并不依赖飞牛应用中心里的入口。Flux Music 内置了同一套协议，因此可以**把官方客户端指向 Flux Music**，用本应用的曲库、歌单和播放能力替代官方飞牛音乐。
+
+### 怎么连
+
+1. 确认配置里开启了兼容层（默认开启）：
+
+```toml
+[fn_music_server]
+enabled = true
+```
+
+2. 记下 Flux Music 的监听地址。FPK 安装时是 `service_port = 3080`，也就是 `http://<NAS_IP>:3080`；Docker 或本地运行时看 `[basic] bind_address`。
+
+3. 在官方「飞牛音乐」App 的登录页填写：
+
+| 字段 | 填什么 |
+| --- | --- |
+| 服务器地址 | `http://<NAS_IP>:3080`（填 `http://<NAS_IP>:3080/music` 也可以，两个前缀都支持） |
+| 账号 / 密码 | 与 Flux Music `[auth]` 里的 `username` / `password` 相同（客户端会先做一次 SHA-256，服务端两种都接受） |
+
+4. 登录后即可浏览曲库、播放、建歌单。手机端如果提示连不上，先确认地址里带上了 `http://` 前缀和端口。
+
+### 实现了哪些接口
+
+协议细节与官方一致：
+
+- **包络**：所有 JSON 接口返回 `{code, msg, data}`，`code = 0` 表示成功；未登录返回 HTTP 401 + `code = 120001`。
+- **鉴权**：登录返回 `userToken`，客户端放在 `music-token` Cookie 里（也接受 `Authorization: Bearer <token>`）。会话存库，重启后手机端无需重新登录。
+- **路径前缀**：`/api/v1/**` 与 `/music/api/v1/**` 等价，后者内部改写到前者。
+- **端点**：`/sys/config`、`/sys/info`、`/user/{password-login,auth-login,logout,me,list,temp-token,passwd-change}`、`/track/{list,stream,audio-info,metadata,hls/:guid/:filename,transcode,roam-*}`、`/album/*`、`/artist/*`、`/genre/list`、`/search/{track,album,artist,playlist,suggest}`、`/playlist/*`、`/favorite-track/*`、`/play-history/*`、`/static/cover`、`/shared-library/list`、`/task/*`、`/settings/{server,user}`、`/event/report`。
+- **数据映射**：Flux Music 音乐索引里的每个文件对应一个飞牛音乐「曲目」，GUID 由文件路径派生（稳定、不可遍历）；专辑/艺术家按标签分组；歌单对应本地歌单，歌单增删改会同步重新生成 `.m3u`。
+- **音频流**：`/api/v1/track/stream?guid=...` 支持 `Range`，返回 206 与 `Content-Range`，可拖动进度条。
+
+### 飞牛账号一键登录（可选）
+
+在飞牛系统上，兼容层可以复用飞牛账号服务（`/var/run/trim.accountsrv.sock`）完成 OAuth 授权码换用户信息，从而支持官方 App 的「NAS 账号一键登录」：
+
+```toml
+[fn_music_server]
+nas_oauth = true
+nas_oauth_client_id = "EDDLUH2WLY"     # 官方飞牛音乐使用的 client id
+nas_accountsrv_socket = "/var/run/trim.accountsrv.sock"
+nas_base_url = "http://192.168.1.10:5666"  # 跳转到飞牛登录页用的地址
+```
+
+非飞牛系统上该功能自动关闭，只保留账号密码登录。
+
+### 已知边界
+
+- 不做音频转码与 HLS 分片，`/track/transcode` 只回报就绪，实际播放走原始文件。
+- 没有封面图数据，`/static/cover` 返回占位图；没有歌词库与风格标签，`/lyric/list`、`/genre/list` 返回空列表。
+- 只保留一个管理员账号，`/user/create|edit|delete` 会返回明确的错误提示。
+
 ## 目录
 
 ```
@@ -208,6 +264,7 @@ src/
 ├── config/         配置加载与路径解析
 ├── core/           领域模型、歌单、音源、任务
 ├── download_engine/下载调度、命名、标签、校验
+├── fn_music_api/   飞牛音乐协议兼容层（服务端，官方 App 可直连）
 ├── lx_runtime/     LX 脚本沙箱
 ├── playback/       播放会话与流代理
 ├── playlists/      账号歌单、分享歌单、CSV 导入

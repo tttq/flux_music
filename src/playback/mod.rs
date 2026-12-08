@@ -1,8 +1,10 @@
 //! Short-lived browser playback sessions and the streaming proxy.
 
 pub mod cache;
+pub mod file_stream;
 
 pub use cache::{CachedAudio, PlaybackCache};
+pub use file_stream::{parse_byte_range, stream_audio_file};
 
 use std::{
     collections::HashMap,

@@ -484,6 +484,11 @@ fn is_public(path: &str) -> bool {
     )
 }
 
+/// 飞牛音乐兼容层的路径。这些接口自带 `music-token` 鉴权，不走 Web 会话。
+fn is_fn_music_api(path: &str) -> bool {
+    path.starts_with("/api/v1/") || path.starts_with("/music/")
+}
+
 fn is_api_like(path: &str) -> bool {
     path.starts_with("/api/")
         || path == "/tasks/rows"
@@ -499,11 +504,18 @@ impl Layer for AuthLayer {
     fn handle<'a>(&'a self, cx: &'a Cx, body: Body, next: Next<'a>) -> LayerFuture<'a> {
         Box::pin(async move {
             let path = normalized_path(request::uri(cx).path());
+            let config = self.config.snapshot();
+            if is_fn_music_api(path) {
+                if !config.fn_music_server.enabled {
+                    return Err(topcoat::router::error::not_found().into());
+                }
+                // 兼容层自己校验 `music-token`，这里直接放行。
+                return next.run(cx, body).await;
+            }
             if is_public(path) {
                 return next.run(cx, body).await;
             }
 
-            let config = self.config.snapshot();
             if !config.auth.is_configured() {
                 return Err(see_other(format!("/setup?next={}", encode(&query_next(cx)))).into());
             }

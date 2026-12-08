@@ -109,3 +109,19 @@ git push origin v1.0.17
 
 
 
+
+## 用官方飞牛音乐 App 连接
+
+本包内置了官方「飞牛音乐」的 `/api/v1/**` 协议，官方手机 App 与桌面客户端可以直接连本服务，不需要安装官方飞牛音乐应用。
+
+1. 确认 `config.toml` 里的 `[fn_music_server] enabled = true`（默认开启）。
+2. 在官方 App 登录页填写：
+
+| 字段 | 填什么 |
+| --- | --- |
+| 服务器地址 | `http://<NAS_IP>:3080`（`http://<NAS_IP>:3080/music` 也可以） |
+| 账号 / 密码 | 与 `config.toml` 的 `[auth]` 一致 |
+
+3. 登录后即可浏览曲库、播放、建歌单。
+
+飞牛系统上还可以在 `[fn_music_server]` 里开启 `nas_oauth = true` 并填写 `nas_base_url`，让官方 App 的「NAS 账号一键登录」也可用。

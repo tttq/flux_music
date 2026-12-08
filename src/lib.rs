@@ -9,6 +9,7 @@ pub mod config;
 pub mod core;
 pub mod download_engine;
 pub mod error;
+pub mod fn_music_api;
 pub mod library;
 pub mod lx_runtime;
 pub mod playback;

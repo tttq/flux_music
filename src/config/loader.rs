@@ -345,6 +345,14 @@ pub fn validate(config: &AppConfig) -> Result<()> {
             "飞牛音乐自动同步间隔必须在 1 到 1440 分钟之间",
         ));
     }
+    if config.fn_music_server.enabled {
+        let base = config.fn_music_server.nas_base_url();
+        if !base.is_empty() && !base.starts_with("http://") && !base.starts_with("https://") {
+            return Err(AppError::config(
+                "飞牛音乐兼容层的 NAS 地址必须以 http:// 或 https:// 开头",
+            ));
+        }
+    }
     if !(1..=168).contains(&config.update.check_interval_hours) {
         return Err(AppError::config("版本检查间隔必须在 1 到 168 小时之间"));
     }

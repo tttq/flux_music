@@ -155,7 +155,7 @@ impl NeteaseProvider {
             .get("coverImgUrl")
             .or_else(|| item.get("picUrl"))
             .and_then(Value::as_str)
-            .map(ToString::to_string);
+            .map(|url| url.replacen("http://", "https://", 1));
         summary.creator = item
             .get("creator")
             .and_then(|creator| creator.get("nickname"))
@@ -313,6 +313,43 @@ impl crate::providers::MusicProvider for NeteaseProvider {
             .map(|songs| songs.iter().filter_map(Self::map_track).collect())
             .unwrap_or_default();
         Ok(tracks)
+    }
+
+    async fn search_playlists(
+        &self,
+        keyword: &str,
+        page: u32,
+        limit: u32,
+        cookie: Option<&str>,
+    ) -> Result<Vec<PlaylistSummary>> {
+        let encoded = crate::providers::encode_query(keyword);
+        let limit = limit.clamp(1, 100);
+        let offset = page.saturating_sub(1) * limit;
+        // type=1000 is NetEase's public playlist search directory. It works
+        // anonymously and returns the same summary fields as account lists.
+        let url = format!(
+            "https://music.163.com/api/search/get?s={encoded}&type=1000&limit={limit}&offset={offset}"
+        );
+        let value = self.transport.get_json(&url, &self.headers(cookie)).await?;
+        if let Some(code) = value.get("code").and_then(Value::as_i64) {
+            if code != 200 {
+                return Err(AppError::provider(format!(
+                    "网易云歌单搜索失败，code={code}：{}",
+                    truncate(&value.to_string(), 150)
+                )));
+            }
+        }
+        Ok(value
+            .get("result")
+            .and_then(|result| result.get("playlists"))
+            .and_then(Value::as_array)
+            .map(|playlists| {
+                playlists
+                    .iter()
+                    .filter_map(Self::map_playlist_summary)
+                    .collect()
+            })
+            .unwrap_or_default())
     }
 
     async fn get_music_url(
@@ -591,6 +628,40 @@ mod tests {
         assert_eq!(tracks[0].artist, "周杰伦");
         assert_eq!(tracks[0].duration_secs, 269);
         assert_eq!(tracks[0].platform, MusicPlatform::Netease);
+    }
+
+    #[tokio::test]
+    async fn parses_playlist_search_results() {
+        let (provider, _) = provider(vec![(
+            "/api/search/get",
+            json!({
+                "code": 200,
+                "result": {
+                    "playlists": [{
+                        "id": 6792103822u64,
+                        "name": "周杰伦-Jay 『网易云精选』",
+                        "coverImgUrl": "http://p1.music.126.net/a.jpg",
+                        "creator": {"nickname": "Buradarrr"},
+                        "trackCount": 144,
+                        "description": "精选"
+                    }]
+                }
+            }),
+        )]);
+        let playlists = provider
+            .search_playlists("周杰伦", 1, 10, None)
+            .await
+            .unwrap();
+        assert_eq!(playlists.len(), 1);
+        assert_eq!(playlists[0].id, "6792103822");
+        assert_eq!(playlists[0].name, "周杰伦-Jay 『网易云精选』");
+        assert_eq!(playlists[0].creator, "Buradarrr");
+        assert_eq!(playlists[0].track_count, 144);
+        assert!(playlists[0]
+            .cover_url
+            .as_deref()
+            .unwrap()
+            .starts_with("https://"));
     }
 
     #[tokio::test]

@@ -13,7 +13,7 @@ use topcoat::{
 
 use crate::{
     app::AppState,
-    core::{MusicPlatform, Quality, Track},
+    core::{MusicPlatform, PlaylistOrigin, PlaylistSummary, Quality, SavedPlaylist, Track},
     download_engine::task_scheduler::EnqueueOptions,
     fn_music_api::library::{self, track_guid},
     ui::{home::today_completed, render},
@@ -29,6 +29,7 @@ pub struct SearchQuery {
     pub q: Option<String>,
     pub platform: Option<String>,
     pub quality: Option<String>,
+    pub mode: Option<String>,
     pub partial: Option<String>,
 }
 
@@ -54,17 +55,175 @@ fn selected_platform(raw: Option<&str>) -> MusicPlatform {
         .unwrap_or(MusicPlatform::QQMusic)
 }
 
+fn selected_mode(raw: Option<&str>) -> &'static str {
+    match raw.map(str::trim) {
+        Some("playlist") | Some("playlists") | Some("歌单") => "playlist",
+        _ => "track",
+    }
+}
+
+fn playlist_cover(url: Option<&str>, class: &str) -> String {
+    match url.filter(|url| !url.trim().is_empty()) {
+        Some(url) => format!(
+            r#"<img class="{class}" src="{url}" alt="" referrerpolicy="no-referrer" loading="lazy">"#,
+            class = class,
+            url = render::attr(url)
+        ),
+        None => format!(
+            r#"<span class="{class} playlist-cover-fallback"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg></span>"#,
+            class = class
+        ),
+    }
+}
+
+fn local_playlist_card(playlist: &SavedPlaylist) -> String {
+    let count = playlist.track_count.max(playlist.tracks.len() as u32);
+    let count_label = if count == 0 {
+        "待同步".to_string()
+    } else {
+        format!("{count} 首")
+    };
+    let creator = if playlist.creator.trim().is_empty() {
+        "未知创建者".to_string()
+    } else {
+        render::esc(&playlist.creator)
+    };
+    format!(
+        r#"<div class="playlist-card-wrap"><a class="playlist-card" href="/playlists/{id}">
+  <div class="playlist-cover-wrap">{cover}</div>
+  <div class="playlist-card-body">
+    <div class="playlist-card-top"><span class="badge">{platform}</span><span class="badge muted">{origin}</span></div>
+    <h3>{name}</h3>
+    <p>{creator} · {count_label}</p>
+  </div>
+</a></div>"#,
+        id = render::attr(&playlist.id),
+        cover = playlist_cover(playlist.cover_url.as_deref(), "playlist-cover"),
+        platform = playlist.platform.label(),
+        origin = playlist.origin.label(),
+        name = render::esc(&playlist.name),
+        creator = creator,
+        count_label = count_label,
+    )
+}
+
+fn online_playlist_card(playlist: &PlaylistSummary) -> String {
+    let creator = if playlist.creator.trim().is_empty() {
+        "未知创建者".to_string()
+    } else {
+        render::esc(&playlist.creator)
+    };
+    let count = if playlist.track_count == 0 {
+        "曲目数待读取".to_string()
+    } else {
+        format!("{} 首", playlist.track_count)
+    };
+    let reference = format!("{}:{}", playlist.platform.key(), playlist.id);
+    format!(
+        r#"<div class="playlist-card-wrap"><div class="playlist-card">
+  <div class="playlist-cover-wrap">{cover}</div>
+  <div class="playlist-card-body">
+    <div class="playlist-card-top"><span class="badge">{platform}</span><span class="badge muted">{count}</span></div>
+    <h3>{name}</h3>
+    <p>{creator}</p>
+    <form method="post" action="/playlists/import" class="inline-form" style="margin-top:4px">
+      <input type="hidden" name="input" value="{reference}">
+      <button class="btn primary small" type="submit">导入歌单</button>
+    </form>
+  </div>
+</div></div>"#,
+        cover = playlist_cover(playlist.cover_url.as_deref(), "playlist-cover"),
+        platform = playlist.platform.label(),
+        count = count,
+        name = render::esc(&playlist.name),
+        creator = creator,
+        reference = render::attr(&reference),
+    )
+}
+
+fn playlist_platform_options(selected: MusicPlatform) -> String {
+    MusicPlatform::account_platforms()
+        .into_iter()
+        .map(|platform| {
+            format!(
+                r#"<option value="{}"{}>{}</option>"#,
+                platform.key(),
+                if platform == selected {
+                    " selected"
+                } else {
+                    ""
+                },
+                platform.label()
+            )
+        })
+        .collect()
+}
+
+fn search_href(mode: &str, keyword: &str, platform: MusicPlatform, quality: Quality) -> String {
+    format!(
+        "/search?mode={mode}&q={}&platform={}&quality={}",
+        crate::providers::encode_query(keyword),
+        platform.key(),
+        quality.key()
+    )
+}
+
+fn mode_tabs(active: &str, keyword: &str, platform: MusicPlatform, quality: Quality) -> String {
+    format!(
+        r#"<div class="tabs search-tabs">
+  <a class="tab{}" href="{}">单曲</a>
+  <a class="tab{}" href="{}">歌单</a>
+</div>"#,
+        if active == "track" { " active" } else { "" },
+        render::attr(&search_href("track", keyword, platform, quality)),
+        if active == "playlist" { " active" } else { "" },
+        render::attr(&search_href("playlist", keyword, platform, quality)),
+    )
+}
+
 #[route(GET "/search")]
 pub async fn page(cx: &Cx) -> Result<Html<String>> {
     let state = app(cx);
     let query = query_params::<SearchQuery>(cx)?;
     let partial_request = hx_request(cx) || query.partial.as_deref() == Some("1");
     let keyword = query.q.clone().unwrap_or_default().trim().to_string();
-    let platform = selected_platform(query.platform.as_deref());
+    let mode = selected_mode(query.mode.as_deref());
+    let requested_platform = selected_platform(query.platform.as_deref());
+    let platform = if mode == "playlist" && requested_platform == MusicPlatform::Lx {
+        MusicPlatform::QQMusic
+    } else {
+        requested_platform
+    };
     let quality = selected_quality(query.quality.as_deref(), &state);
     let stats = state.engine.stats().await.unwrap_or_default();
     let today = today_completed(&state).await;
     let indexed = state.music_index.count();
+    let local_playlists = if mode == "playlist" && !keyword.is_empty() {
+        let mut lists = state
+            .playlists
+            .list(PlaylistOrigin::Imported, None, 500)
+            .await
+            .unwrap_or_default();
+        lists.extend(
+            state
+                .playlists
+                .list(PlaylistOrigin::Account, None, 500)
+                .await
+                .unwrap_or_default(),
+        );
+        let needle = keyword.to_lowercase();
+        lists.retain(|playlist| playlist.name.to_lowercase().contains(&needle));
+        lists.sort_by(|left, right| {
+            left.name
+                .to_lowercase()
+                .cmp(&right.name.to_lowercase())
+                .then(left.platform.key().cmp(right.platform.key()))
+        });
+        lists.truncate(24);
+        lists
+    } else {
+        Vec::new()
+    };
     let (total, mut hits) = state.music_index.count_and_page_where(
         |entry| library::matches_keyword(entry, &keyword),
         0,
@@ -124,7 +283,29 @@ pub async fn page(cx: &Cx) -> Result<Html<String>> {
         })
         .collect::<String>();
 
-    let local_results = if keyword.is_empty() {
+    let local_results = if mode == "playlist" {
+        if keyword.is_empty() {
+            render::empty_state(
+                "输入歌单名",
+                "可以搜索本地歌单，也可以搜索 QQ 音乐 / 网易云音乐在线歌单。",
+            )
+        } else if local_playlists.is_empty() {
+            render::empty_state(
+                &format!("本地没有找到歌单“{}”", keyword),
+                "下方是在线歌单搜索结果，可直接导入；也可以换一个歌单名试试。",
+            )
+        } else {
+            let cards = local_playlists
+                .iter()
+                .map(local_playlist_card)
+                .collect::<String>();
+            format!(
+                r#"<div class="section-title"><h2>本地歌单</h2><span class="muted small">共 {} 个</span></div>
+<div class="playlist-grid">{cards}</div>"#,
+                local_playlists.len()
+            )
+        }
+    } else if keyword.is_empty() {
         if indexed == 0 {
             render::empty_state(
                 "音乐库索引为空",
@@ -159,6 +340,32 @@ pub async fn page(cx: &Cx) -> Result<Html<String>> {
 
     let online_section = if keyword.is_empty() {
         String::new()
+    } else if mode == "playlist" {
+        match state
+            .providers
+            .search_playlists(platform, &keyword, 1, 20)
+            .await
+        {
+            Ok(playlists) if playlists.is_empty() => {
+                r#"<div class="section-title"><h2>在线歌单</h2></div><div class="alert">没有找到在线歌单。换一个歌单名或平台试试。</div>"#.to_string()
+            }
+            Ok(playlists) => {
+                let cards = playlists
+                    .iter()
+                    .map(online_playlist_card)
+                    .collect::<String>();
+                format!(
+                    r#"<div class="section-title"><h2>在线歌单</h2><span class="muted small">共 {} 个 · 优先搜索 {}，无结果时跨平台兜底；导入后可播放和下载</span></div>
+<div class="playlist-grid">{cards}</div>"#,
+                    playlists.len(),
+                    platform.label()
+                )
+            }
+            Err(error) => format!(
+                r#"<div class="section-title"><h2>在线歌单</h2></div><div class="alert error">在线歌单搜索失败：{}</div>"#,
+                render::esc(&error.user_message())
+            ),
+        }
     } else {
         match state.providers.search(platform, &keyword, 1, 30).await {
             Ok(tracks) if tracks.is_empty() => format!(
@@ -223,14 +430,16 @@ pub async fn page(cx: &Cx) -> Result<Html<String>> {
         }
     };
 
+    let ordered_results = if mode == "playlist" {
+        format!("{local_results}{online_section}")
+    } else {
+        format!("{online_section}{local_results}")
+    };
     let results = format!(
         r#"<div id="search-results" class="search-results">
 <div id="search-download-result"></div>
-{online_section}
-{local_results}
-</div>"#,
-        online_section = online_section,
-        local_results = local_results
+{ordered_results}
+</div>"#
     );
 
     // Topcoat 局部加载：HTMX 搜索只回传结果区，避免每次输入都重绘整个页面。
@@ -238,32 +447,75 @@ pub async fn page(cx: &Cx) -> Result<Html<String>> {
         return Ok(Html(results));
     }
 
+    let playlist_mode = mode == "playlist";
+    let page_title = if playlist_mode {
+        "搜索歌单"
+    } else {
+        "搜索音乐"
+    };
+    let placeholder = if playlist_mode {
+        "歌单名 / 创建者"
+    } else {
+        "歌曲名 / 艺术家 / 专辑"
+    };
+    let platform_options = if playlist_mode {
+        playlist_platform_options(platform)
+    } else {
+        render::platform_options(platform)
+    };
+    let quality_field = if playlist_mode {
+        String::new()
+    } else {
+        format!(
+            r#"<select name="quality" aria-label="目标音质">{}</select>"#,
+            render::quality_options(quality)
+        )
+    };
+    let scope = if playlist_mode {
+        format!(
+            r#"<span class="badge muted">本地匹配 {local_count} 个</span>
+    <span class="badge busy">{platform} 在线</span>"#,
+            local_count = local_playlists.len(),
+            platform = platform.label()
+        )
+    } else {
+        format!(
+            r#"<span class="badge muted">本地索引 {indexed} 首</span>
+    <span class="badge busy">{platform} 在线</span>"#,
+            platform = platform.label()
+        )
+    };
+
     let mut body = format!(
         r#"<div class="page-head">
-  <div><span class="eyebrow"><span class="eyebrow-dot"></span>媒体库</span><h1>搜索音乐</h1></div>
+  <div><span class="eyebrow"><span class="eyebrow-dot"></span>媒体库</span><h1>{page_title}</h1></div>
 </div>
 <div class="card search-card">
+  {tabs}
   <form method="get" action="/search" class="search-form" hx-get="/search" hx-target='#search-results' hx-swap="outerHTML" hx-vals='{{"partial":"1"}}' hx-sync="this:replace" hx-indicator='#search-loading'>
+    <input type="hidden" name="mode" value="{mode}">
     <label class="search-input-wrap">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-      <input type="search" name="q" value="{keyword}" placeholder="歌曲名 / 艺术家 / 专辑" autofocus aria-label="搜索关键词">
+      <input type="search" name="q" value="{keyword}" placeholder="{placeholder}" autofocus aria-label="搜索关键词">
     </label>
     <select name="platform" aria-label="搜索平台">{platform_options}</select>
-    <select name="quality" aria-label="目标音质">{quality_options}</select>
+    {quality_field}
     <button class="btn primary" type="submit">搜索</button>
     <span id="search-loading" class="htmx-indicator search-loading">搜索中…</span>
   </form>
   <div class="search-scope">
-    <span class="badge muted">本地索引 {indexed} 首</span>
-    <span class="badge busy">{platform_label} 在线</span>
+    {scope}
   </div>
   {results}
 </div>"#,
+        page_title = page_title,
+        tabs = mode_tabs(mode, &keyword, platform, quality),
+        mode = mode,
         keyword = render::attr(&keyword),
-        indexed = indexed,
-        platform_label = platform.label(),
-        platform_options = render::platform_options(platform),
-        quality_options = render::quality_options(quality),
+        placeholder = placeholder,
+        platform_options = platform_options,
+        quality_field = quality_field,
+        scope = scope,
         results = results
     );
     body.push_str(
@@ -305,12 +557,7 @@ pub async fn page(cx: &Cx) -> Result<Html<String>> {
     );
 
     Ok(Html(render::shell(
-        &state,
-        &stats,
-        today,
-        "搜索音乐",
-        "/search",
-        &body,
+        &state, &stats, today, page_title, "/search", &body,
     )))
 }
 

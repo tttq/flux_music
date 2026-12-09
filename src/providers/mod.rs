@@ -33,6 +33,21 @@ pub trait MusicProvider: Send + Sync {
         cookie: Option<&str>,
     ) -> Result<Vec<Track>>;
 
+    /// Searches public playlists by name. Providers that do not expose a
+    /// playlist directory can keep the default unsupported implementation.
+    async fn search_playlists(
+        &self,
+        _keyword: &str,
+        _page: u32,
+        _limit: u32,
+        _cookie: Option<&str>,
+    ) -> Result<Vec<PlaylistSummary>> {
+        Err(AppError::Unsupported(format!(
+            "{} 不支持歌单搜索",
+            self.name()
+        )))
+    }
+
     async fn get_music_url(
         &self,
         track: &Track,

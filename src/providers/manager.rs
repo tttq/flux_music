@@ -293,6 +293,63 @@ impl ProviderManager {
         }
     }
 
+    /// Searches public playlists by name. Used by the search page's playlist
+    /// mode; LX sources do not expose a public playlist directory.
+    pub async fn search_playlists(
+        &self,
+        platform: MusicPlatform,
+        keyword: &str,
+        page: u32,
+        limit: u32,
+    ) -> Result<Vec<PlaylistSummary>> {
+        let keyword = keyword.trim();
+        if keyword.is_empty() {
+            return Err(AppError::bad_request("歌单搜索关键词不能为空"));
+        }
+        if platform == MusicPlatform::Lx {
+            return Err(AppError::Unsupported(
+                "LX 音源不支持按歌单名搜索，请选择 QQ 音乐或网易云音乐".to_string(),
+            ));
+        }
+        let mut errors = Vec::new();
+        if let Some(provider) = self.official_provider(platform) {
+            let lease = self.acquire(platform).await;
+            self.throttle().await;
+            match provider
+                .search_playlists(
+                    keyword,
+                    page,
+                    limit,
+                    lease.as_ref().map(|item| item.cookie.as_str()),
+                )
+                .await
+            {
+                Ok(playlists) if !playlists.is_empty() => {
+                    self.report_success(&lease).await;
+                    return Ok(playlists);
+                }
+                Ok(_) => errors.push(format!("{} 未搜索到歌单", provider.name())),
+                Err(error) => errors.push(format!("{}：{}", provider.name(), error.user_message())),
+            }
+        }
+        for provider in self.official.values() {
+            if provider.platform() == platform {
+                continue;
+            }
+            self.throttle().await;
+            match provider.search_playlists(keyword, page, limit, None).await {
+                Ok(playlists) if !playlists.is_empty() => return Ok(playlists),
+                Ok(_) => {}
+                Err(error) => errors.push(format!("{}：{}", provider.name(), error.user_message())),
+            }
+        }
+        Err(AppError::provider(if errors.is_empty() {
+            "未搜索到歌单".to_string()
+        } else {
+            errors.join("；")
+        }))
+    }
+
     /// Searches exactly one platform without cross-platform fallback. Used by
     /// source diagnostics so a sample song always matches the LX source key.
     pub async fn search_platform(

@@ -269,7 +269,7 @@ impl QqMusicProvider {
             .or_else(|| item.get("cover"))
             .or_else(|| item.get("imgurl"))
             .and_then(Value::as_str)
-            .map(ToString::to_string);
+            .map(|url| url.replacen("http://", "https://", 1));
         summary.creator = item
             .get("creator")
             .and_then(|creator| creator.get("name").or_else(|| creator.get("nick")))
@@ -456,6 +456,54 @@ impl crate::providers::MusicProvider for QqMusicProvider {
             .map(|songs| songs.iter().filter_map(Self::map_track).collect())
             .unwrap_or_default();
         Ok(tracks)
+    }
+
+    async fn search_playlists(
+        &self,
+        keyword: &str,
+        page: u32,
+        limit: u32,
+        cookie: Option<&str>,
+    ) -> Result<Vec<PlaylistSummary>> {
+        let encoded = crate::providers::encode_query(keyword);
+        let limit = limit.clamp(1, 50);
+        // This search endpoint is separate from `client_search_cp`; `t=2`
+        // on the song search endpoint is no longer accepted by QQ Music.
+        let url = format!(
+            "https://c.y.qq.com/soso/fcgi-bin/client_music_search_songlist?query={encoded}&page_no={}&num_per_page={limit}&format=json&remoteplace=txt.yqq.playlist&flag_qc=0",
+            page.saturating_sub(1)
+        );
+        let mut headers = self.headers(cookie);
+        headers.retain(|(name, _)| !name.eq_ignore_ascii_case("Referer"));
+        headers.push((
+            "Referer".to_string(),
+            "https://y.qq.com/portal/search.html".to_string(),
+        ));
+        let value = self.transport.get_json(&url, &headers).await?;
+        if let Some(code) = value.get("code").and_then(Value::as_i64) {
+            if code != 0 {
+                return Err(AppError::provider(format!(
+                    "QQ 音乐歌单搜索失败，code={code}：{}",
+                    truncate(&value.to_string(), 150)
+                )));
+            }
+        }
+        Ok(value
+            .get("data")
+            .and_then(|data| data.get("list"))
+            .and_then(Value::as_array)
+            .map(|playlists| {
+                playlists
+                    .iter()
+                    .filter_map(|item| {
+                        let mut summary = Self::map_summary(item, false)?;
+                        summary.name = decode_entities(&summary.name);
+                        summary.creator = decode_entities(&summary.creator);
+                        Some(summary)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default())
     }
 
     async fn get_music_url(
@@ -786,6 +834,39 @@ mod tests {
         assert_eq!(tracks[0].id, "003OUlho2HcRHC");
         assert_eq!(tracks[0].artist, "周杰伦");
         assert!(tracks[0].cover_url.is_some());
+    }
+
+    #[tokio::test]
+    async fn parses_playlist_search_results() {
+        let provider = provider(vec![(
+            "client_music_search_songlist",
+            json!({
+                "code": 0,
+                "data": {
+                    "list": [{
+                        "dissid": "3805603854",
+                        "dissname": "周杰伦&#32;&#58;&#32;一张歌单全听完",
+                        "imgurl": "http://p.qpic.cn/music_cover/a.jpg",
+                        "song_count": 223,
+                        "creator": {"name": "歌单狂魔"}
+                    }]
+                }
+            }),
+        )]);
+        let playlists = provider
+            .search_playlists("周杰伦", 1, 20, None)
+            .await
+            .unwrap();
+        assert_eq!(playlists.len(), 1);
+        assert_eq!(playlists[0].id, "3805603854");
+        assert_eq!(playlists[0].name, "周杰伦 : 一张歌单全听完");
+        assert_eq!(playlists[0].creator, "歌单狂魔");
+        assert_eq!(playlists[0].track_count, 223);
+        assert!(playlists[0]
+            .cover_url
+            .as_deref()
+            .unwrap()
+            .starts_with("https://"));
     }
 
     #[tokio::test]

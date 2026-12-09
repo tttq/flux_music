@@ -15,6 +15,7 @@ pub mod handlers;
 pub mod library;
 pub mod metadata;
 pub mod nas_oauth;
+pub mod online;
 pub mod playlists;
 pub mod protocol;
 pub mod session;

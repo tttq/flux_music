@@ -100,6 +100,37 @@ fn search_title(title: &str) -> String {
     }
 }
 
+/// 在线搜索结果自带的封面 URL。官方 App 通过 `/static/cover` 拉取时，
+/// 这里直接代理平台图片，避免为每首临时歌曲落盘。
+pub async fn fetch_remote_cover(url: &str) -> Option<(Vec<u8>, &'static str)> {
+    let url = url.trim();
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return None;
+    }
+    let referer = if url.contains("qq.com") || url.contains("gtimg.cn") || url.contains("y.qq.com")
+    {
+        "https://y.qq.com/"
+    } else if url.contains("163.com") || url.contains("126.net") {
+        "https://music.163.com/"
+    } else {
+        "https://y.qq.com/"
+    };
+    let response = client()
+        .get(url)
+        .header("Referer", referer)
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let bytes = response.bytes().await.ok()?;
+    if bytes.len() < 1024 || bytes.len() > MAX_COVER_BYTES {
+        return None;
+    }
+    image_content_type(&bytes).map(|content_type| (bytes.to_vec(), content_type))
+}
+
 async fn fetch_cover(query: &str, entry: &MusicIndexEntry) -> Option<(Vec<u8>, &'static str)> {
     let candidates = search_candidates(query).await?;
     let best = pick_candidate(entry, &candidates)?;

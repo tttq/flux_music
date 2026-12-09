@@ -293,6 +293,49 @@ impl ProviderManager {
         }
     }
 
+    /// 搜索联想里的高置信度原曲。只查指定平台，失败时返回空列表，不阻塞
+    /// 普通搜索兜底。
+    pub async fn search_top(
+        &self,
+        platform: MusicPlatform,
+        keyword: &str,
+        limit: u32,
+    ) -> Result<Vec<Track>> {
+        let keyword = keyword.trim();
+        if keyword.is_empty() || platform == MusicPlatform::Lx {
+            return Ok(Vec::new());
+        }
+        let Some(provider) = self.official_provider(platform) else {
+            return Ok(Vec::new());
+        };
+        let lease = self.acquire(platform).await;
+        self.throttle().await;
+        match provider
+            .search_top(
+                keyword,
+                limit,
+                lease.as_ref().map(|item| item.cookie.as_str()),
+            )
+            .await
+        {
+            Ok(tracks) => {
+                if !tracks.is_empty() {
+                    self.report_success(&lease).await;
+                }
+                Ok(tracks)
+            }
+            Err(error) => {
+                tracing::warn!(
+                    platform = platform.key(),
+                    %error,
+                    keyword,
+                    "搜索联想原曲失败"
+                );
+                Ok(Vec::new())
+            }
+        }
+    }
+
     /// Searches public playlists by name. Used by the search page's playlist
     /// mode; LX sources do not expose a public playlist directory.
     pub async fn search_playlists(

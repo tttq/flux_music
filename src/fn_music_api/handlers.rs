@@ -32,7 +32,7 @@ use crate::{
 
 use super::{
     library::{self, Library},
-    nas_oauth, playlists,
+    nas_oauth, online, playlists,
     protocol::{
         bad_request, fail, not_found, ok, server_error, Paging, QueryMap, CODE_ADMIN_REQUIRED,
         CODE_UNKNOWN, MAX_BODY_BYTES,
@@ -1077,7 +1077,21 @@ async fn track_metadata(cx: &Cx) -> Result<Response> {
             }
             Ok(ok(value))
         }
-        None => Ok(not_found("曲目不存在")),
+        None => {
+            if let Some(track) = online::lookup(&target) {
+                let mut value = online::track_vo(&track, &target);
+                if let Some(map) = value.as_object_mut() {
+                    map.insert(
+                        "songKey".to_string(),
+                        json!(format!("{}:{}", track.platform.key(), track.id)),
+                    );
+                    map.insert("quality".to_string(), json!("high"));
+                    map.insert("source".to_string(), json!(track.platform.key()));
+                }
+                return Ok(ok(value));
+            }
+            Ok(not_found("曲目不存在"))
+        }
     }
 }
 
@@ -1096,6 +1110,32 @@ async fn lyric_list(cx: &Cx) -> Result<Response> {
         .or_else(|| query.get("guid"))
         .unwrap_or_default()
         .to_string();
+    if let Some(track) = online::lookup(&track_guid) {
+        let lyric = tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            state.providers.get_lyric(&track),
+        )
+        .await
+        .ok()
+        .and_then(|result| result.ok())
+        .filter(|lyric| !lyric.is_empty())
+        .map(|lyric| lyric.merged_lrc());
+        let Some(content) = lyric else {
+            return Ok(ok(json!({ "list": [], "preferred": Value::Null })));
+        };
+        let lyric_guid = super::protocol::md5_hex(&format!("lyric:online:{}", track_guid));
+        let is_lrc = content.contains('[') && content.contains(']');
+        return Ok(ok(json!({
+            "list": [{
+                "guid": lyric_guid,
+                "trackGUID": track_guid,
+                "content": content,
+                "isLRC": is_lrc,
+                "offset": 0,
+            }],
+            "preferred": lyric_guid,
+        })));
+    }
     // 有些客户端会把队列里上一首的 GUID 带过来，但同时带上当前曲名。
     // 曲名/歌手存在时优先按元数据纠正，避免“放 A 显示 B 的歌词”。
     let requested_title = query
@@ -1291,6 +1331,17 @@ async fn search_track_page(state: &AppState, keyword: &str, paging: Paging) -> R
         offset,
         paging.size as usize,
     );
+    if total == 0 {
+        let items = online_search_items(state, keyword, paging.page, paging.size).await;
+        let has_more = items.len() >= paging.size as usize && !items.is_empty();
+        return Ok(ok(json!({
+            "items": items.clone(),
+            "list": items,
+            "total": paging.offset() + items.len(),
+            "sort": "relevance,desc",
+            "hasMore": has_more,
+        })));
+    }
     let items = matched
         .iter()
         .map(|entry| {
@@ -1308,6 +1359,32 @@ async fn search_track_page(state: &AppState, keyword: &str, paging: Paging) -> R
         "sort": "relevance,desc",
         "hasMore": offset + matched.len() < total,
     })))
+}
+
+/// 在线搜索结果转成官方 VO。只在本地索引没有命中时使用，避免本地歌与
+/// 在线歌重复出现在结果列表里。
+async fn online_search_items(state: &AppState, keyword: &str, page: u32, limit: u32) -> Vec<Value> {
+    let tracks = online::search(state, keyword, page, limit).await;
+    online_vo_items(&tracks)
+}
+
+async fn online_suggest_items(state: &AppState, keyword: &str, limit: u32) -> Vec<Value> {
+    let tracks = online::search_suggest(state, keyword, limit).await;
+    online_vo_items(&tracks)
+}
+
+fn online_vo_items(tracks: &[crate::core::Track]) -> Vec<Value> {
+    tracks
+        .iter()
+        .map(|track| {
+            let guid = online::remember(track);
+            let mut value = online::track_vo(track, &guid);
+            if let Some(map) = value.as_object_mut() {
+                map.insert("score".to_string(), json!(1.0));
+            }
+            value
+        })
+        .collect()
 }
 
 /// `GET /api/v1/search/album`：搜索专辑。
@@ -1441,18 +1518,22 @@ async fn search_suggest(cx: &Cx) -> Result<Response> {
         .to_string();
     let library = Library::load(&state);
 
-    let track_total = library
+    let mut track_total = library
         .entries
         .iter()
         .filter(|entry| library::matches_keyword(entry, &keyword))
         .count();
-    let tracks = library
+    let mut tracks = library
         .entries
         .iter()
         .filter(|entry| library::matches_keyword(entry, &keyword))
         .take(10)
         .map(|entry| library::track_vo(entry, false))
         .collect::<Vec<Value>>();
+    if track_total == 0 {
+        tracks = online_suggest_items(&state, &keyword, 10).await;
+        track_total = tracks.len();
+    }
     let album_total = library
         .albums()
         .iter()
@@ -1902,6 +1983,9 @@ async fn track_stream(cx: &Cx) -> Result<Response> {
         .music_index
         .find_entry_where(|entry| library::track_guid(&entry.path) == target)
     else {
+        if let Some(track) = online::lookup(&target) {
+            return online_track_stream(cx, &state, &target, track).await;
+        }
         return Ok(not_found("曲目不存在"));
     };
     let path = std::path::PathBuf::from(&entry.path);
@@ -1918,6 +2002,47 @@ async fn track_stream(cx: &Cx) -> Result<Response> {
     .await
 }
 
+/// 在线曲目出流。首次播放时向音乐平台解析地址并建立播放票据；后续同一
+/// GUID 的 Range 请求直接复用票据，避免每个分片都重新解析一次。
+async fn online_track_stream(
+    cx: &Cx,
+    state: &AppState,
+    guid: &str,
+    track: crate::core::Track,
+) -> Result<Response> {
+    if let Some(ticket_id) = online::ticket(guid) {
+        match serve_online_ticket(cx, state, &ticket_id).await {
+            Ok(response) => return Ok(response),
+            Err(error) => {
+                tracing::warn!(%error, "在线曲目播放票据失效，重新解析");
+            }
+        }
+    }
+    let ticket = state
+        .playback
+        .create(&state.providers, track, crate::core::Quality::High, None)
+        .await?;
+    online::remember_ticket(guid, &ticket.id);
+    serve_online_ticket(cx, state, &ticket.id).await
+}
+
+async fn serve_online_ticket(cx: &Cx, state: &AppState, ticket_id: &str) -> Result<Response> {
+    if let Some(key) = ticket_id.strip_prefix("cache-") {
+        if let Some(cached) = state.playback.cached(key) {
+            return crate::playback::file_stream::stream_audio_file(
+                cx,
+                &cached.path,
+                &cached.ext,
+                "private, max-age=3600",
+                "音频",
+            )
+            .await;
+        }
+        return Ok(not_found("音频缓存不存在"));
+    }
+    crate::ui::player::proxy_playback_session(cx, ticket_id).await
+}
+
 /// `GET /api/v1/track/audio-info`：音频规格。
 #[route(GET "/api/v1/track/audio-info")]
 async fn track_audio_info(cx: &Cx) -> Result<Response> {
@@ -1931,6 +2056,21 @@ async fn track_audio_info(cx: &Cx) -> Result<Response> {
         .music_index
         .find_entry_where(|entry| library::track_guid(&entry.path) == target)
     else {
+        if let Some(track) = online::lookup(&target) {
+            return Ok(ok(json!({
+                "path": "",
+                "extension": "mp3",
+                "format": "mp3",
+                "size": 0,
+                "sampleRate": 0,
+                "bitDepth": 0,
+                "bitrate": 320,
+                "channel": 2,
+                "channels": 2,
+                "codec": "mp3",
+                "duration": track.duration_secs,
+            })));
+        }
         return Ok(not_found("曲目不存在"));
     };
     let mut value = library::audio_spec(&entry);
@@ -1961,6 +2101,22 @@ async fn track_hls(cx: &Cx) -> Result<Response> {
         .music_index
         .find_entry_where(|entry| library::track_guid(&entry.path) == target)
     else {
+        if let Some(track) = online::lookup(&target) {
+            if name.ends_with(".m3u8") {
+                let request_path = original_uri(cx).path().to_string();
+                let prefix = api_prefix(&request_path);
+                let playlist = format!(
+                    "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:3600\n#EXTINF:3600.0,\n{prefix}/api/v1/track/stream?guid={target}\n#EXT-X-ENDLIST\n"
+                );
+                return Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "application/vnd.apple.mpegurl")
+                    .header("cache-control", "no-store")
+                    .body(Body::from(playlist))
+                    .map_err(|error| AppError::internal(format!("构建播放列表失败：{error}")))?);
+            }
+            return online_track_stream(cx, &state, &target, track).await;
+        }
         return Ok(not_found("曲目不存在"));
     };
     let path = std::path::PathBuf::from(&entry.path);
@@ -2088,7 +2244,17 @@ async fn static_cover(cx: &Cx) -> Result<Response> {
                 }
             }
         }
-        None => None,
+        None => {
+            if let Some(track) = online::lookup(&cover_id) {
+                if let Some(url) = track.cover_url.as_deref() {
+                    super::cover::fetch_remote_cover(url).await
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
     };
     let (bytes, content_type) = image.unwrap_or_else(|| (placeholder_png(), "image/png"));
     Ok(Response::builder()
@@ -2248,6 +2414,11 @@ async fn track_transcode(cx: &Cx, body: Body) -> Result<Response> {
     };
     if target.is_empty() {
         return Ok(bad_request("缺少曲目 GUID"));
+    }
+    if online::is_online(&target) {
+        // 在线曲目直接由 `/track/stream` 代理平台音频；这里不启动本地
+        // 转码会话，返回 ready 让 App 走 HLS 回落播放列表。
+        return Ok(ok(json!({ "status": "ready", "errno": 0, "errmsg": "" })));
     }
     let Some(entry) = state
         .music_index

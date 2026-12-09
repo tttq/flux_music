@@ -33,6 +33,18 @@ pub trait MusicProvider: Send + Sync {
         cookie: Option<&str>,
     ) -> Result<Vec<Track>>;
 
+    /// 搜索联想里的高置信度歌曲。官方 App 的搜索框只给一个关键词时，
+    /// 普通搜索接口容易被翻唱/UGC 结果淹没；实现该方法的平台可以先返回
+    /// 联想接口命中的原曲，调用方再把它们排在普通搜索结果前面。
+    async fn search_top(
+        &self,
+        _keyword: &str,
+        _limit: u32,
+        _cookie: Option<&str>,
+    ) -> Result<Vec<Track>> {
+        Ok(Vec::new())
+    }
+
     /// Searches public playlists by name. Providers that do not expose a
     /// playlist directory can keep the default unsupported implementation.
     async fn search_playlists(

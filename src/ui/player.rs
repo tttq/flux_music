@@ -144,12 +144,18 @@ pub async fn resolve(
 
 #[route(GET "/api/playback/stream/{session_id}")]
 pub async fn stream(cx: &Cx) -> Result<Response> {
-    let state = app(cx);
     let id = session_id(cx).to_string();
+    proxy_playback_session(cx, &id).await
+}
+
+/// 把播放票据的音频流代理给调用方。飞牛音乐兼容层的在线曲目也复用它，
+/// 这样 Range、Content-Range 与缓存响应头都只有一份实现。
+pub async fn proxy_playback_session(cx: &Cx, id: &str) -> Result<Response> {
+    let state = app(cx);
     let range = headers(cx)
         .get("range")
         .and_then(|value| value.to_str().ok());
-    let upstream = state.playback.open_stream(&id, range).await?;
+    let upstream = state.playback.open_stream(id, range).await?;
     let status = upstream.status();
     let mut builder = Response::builder().status(status);
     for name in [
@@ -164,11 +170,11 @@ pub async fn stream(cx: &Cx) -> Result<Response> {
             builder = builder.header(name, value);
         }
     }
-    let stream = upstream
+    let body_stream = upstream
         .bytes_stream()
         .map_ok(http_body::Frame::data)
         .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) });
-    let body = Body::new(http_body_util::StreamBody::new(stream));
+    let body = Body::new(http_body_util::StreamBody::new(body_stream));
     Ok(builder
         .body(body)
         .map_err(|error| AppError::internal(format!("构建播放响应失败：{error}")))?)

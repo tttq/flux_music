@@ -122,6 +122,80 @@ impl QqMusicProvider {
         Some(track)
     }
 
+    /// 按 songmid 读取详情。QQ 的搜索列表缺少完整专辑信息，播放地址本身
+    /// 只需要 songmid；这里用单曲详情接口补全标题、歌手、专辑和封面。
+    async fn load_tracks_by_ids(&self, ids: &[String], cookie: Option<&str>) -> Result<Vec<Track>> {
+        let headers = self.headers(cookie);
+        let futures = ids.iter().take(5).filter_map(|id| {
+            let id = id.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let url = format!(
+                "https://c.y.qq.com/v8/fcg-bin/fcg_play_single_song.fcg?songmid={}&format=json",
+                crate::providers::encode_query(id)
+            );
+            let headers = headers.clone();
+            Some(async move {
+                let value = self.transport.get_json(&url, &headers).await.ok()?;
+                if value.get("code").and_then(Value::as_i64).unwrap_or(0) != 0 {
+                    return None;
+                }
+                value
+                    .get("data")
+                    .and_then(Value::as_array)
+                    .and_then(|items| items.first())
+                    .and_then(Self::map_track)
+            })
+        });
+        let tracks = futures_util::future::join_all(futures)
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
+        Ok(tracks)
+    }
+
+    /// 搜索联想接口。`smartbox_new` 对“稻香”这类纯歌名会优先返回原曲，
+    /// 而普通 `client_search_cp` 经常被翻唱/UGC 挤满。
+    async fn search_top_tracks(
+        &self,
+        keyword: &str,
+        limit: u32,
+        cookie: Option<&str>,
+    ) -> Result<Vec<Track>> {
+        let encoded = crate::providers::encode_query(keyword);
+        let url = format!(
+            "https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?key={encoded}&format=json"
+        );
+        let value = self.transport.get_json(&url, &self.headers(cookie)).await?;
+        if value.get("code").and_then(Value::as_i64).unwrap_or(0) != 0 {
+            return Ok(Vec::new());
+        }
+        let ids = value
+            .pointer("/data/song/itemlist")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        item.get("mid")
+                            .or_else(|| item.get("id"))
+                            .and_then(|value| {
+                                value
+                                    .as_str()
+                                    .map(ToString::to_string)
+                                    .or_else(|| value.as_i64().map(|number| number.to_string()))
+                            })
+                    })
+                    .filter(|id| !id.trim().is_empty())
+                    .take(limit.clamp(1, 10) as usize)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        self.load_tracks_by_ids(&ids, cookie).await
+    }
+
     fn uin(cookie: Option<&str>) -> Option<String> {
         let cookie = cookie?;
         for part in cookie.split(';') {
@@ -456,6 +530,19 @@ impl crate::providers::MusicProvider for QqMusicProvider {
             .map(|songs| songs.iter().filter_map(Self::map_track).collect())
             .unwrap_or_default();
         Ok(tracks)
+    }
+
+    async fn search_top(
+        &self,
+        keyword: &str,
+        limit: u32,
+        cookie: Option<&str>,
+    ) -> Result<Vec<Track>> {
+        self.search_top_tracks(keyword, limit, cookie).await
+    }
+
+    async fn tracks_by_ids(&self, ids: &[String], cookie: Option<&str>) -> Result<Vec<Track>> {
+        self.load_tracks_by_ids(ids, cookie).await
     }
 
     async fn search_playlists(

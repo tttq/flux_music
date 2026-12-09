@@ -24,17 +24,31 @@ use super::protocol::{looks_like_sha256, sha256_hex, unauthorized, TOKEN_COOKIE}
 
 pub use crate::storage::fn_music_repo::FnSession;
 
-/// 读取请求里的用户令牌：先看 Cookie，再看 `Authorization: Bearer`。
+/// 读取请求里的用户令牌：先看官方 Cookie，再看 Authorization，最后看
+/// 原生客户端可能使用的 `music-token` / `X-Music-Token` 请求头。
 pub fn token_from_request(cx: &Cx) -> Option<String> {
-    if let Some(cookie) = cookies(cx).get(TOKEN_COOKIE) {
-        let value = cookie.value().trim().to_string();
+    for name in [TOKEN_COOKIE, "desktop-auth-session"] {
+        if let Some(cookie) = cookies(cx).get(name) {
+            let value = cookie.value().trim().to_string();
+            if !value.is_empty() {
+                return Some(value);
+            }
+        }
+    }
+    if let Some(value) = headers(cx)
+        .get("music-token")
+        .or_else(|| headers(cx).get("x-music-token"))
+        .and_then(|value| value.to_str().ok())
+    {
+        let value = value.trim();
         if !value.is_empty() {
-            return Some(value);
+            return Some(value.to_string());
         }
     }
     let header = headers(cx)
         .get("authorization")
-        .and_then(|value| value.to_str().ok())?
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
         .trim()
         .to_string();
     let token = header
@@ -84,6 +98,21 @@ pub fn verify_password(config: &AuthConfig, provided: &str) -> bool {
         provided.eq_ignore_ascii_case(&sha256_hex(config.password.trim()))
     } else {
         provided == config.password
+    }
+}
+
+/// 校验数据库中新增用户的密码，兼容官方客户端的明文 / SHA-256 两种提交。
+pub fn verify_user_password(stored: &str, provided: &str) -> bool {
+    let stored = stored.trim();
+    let provided = provided.trim();
+    if stored.is_empty() || provided.is_empty() {
+        return false;
+    }
+    if looks_like_sha256(provided) {
+        // 新增用户可能由网页保存明文，也可能由官方 App 直接保存 SHA-256。
+        provided.eq_ignore_ascii_case(stored) || provided.eq_ignore_ascii_case(&sha256_hex(stored))
+    } else {
+        provided == stored
     }
 }
 
@@ -191,6 +220,11 @@ mod tests {
         assert!(verify_password(&cfg, &sha256_hex("secret-pass")));
         assert!(!verify_password(&cfg, "wrong"));
         assert!(!verify_password(&cfg, ""));
+        assert!(verify_user_password("user-pass", "user-pass"));
+        assert!(verify_user_password("user-pass", &sha256_hex("user-pass")));
+        assert!(!verify_user_password("user-pass", "wrong"));
+        let hashed = sha256_hex("user-pass");
+        assert!(verify_user_password(&hashed, &hashed));
     }
 
     #[test]

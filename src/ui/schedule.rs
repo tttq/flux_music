@@ -141,7 +141,7 @@ pub async fn page(cx: &Cx) -> Result<Html<String>> {
 
     let body = format!(
         r#"<div class="page-head">
-  <div><span class="eyebrow"><span class="eyebrow-dot"></span>自动化</span><h1>定时任务</h1><p>使用 Cron 计划自动下载每日推荐、官方榜单、歌单更新与音源仓库。</p></div>
+  <div><span class="eyebrow"><span class="eyebrow-dot"></span>自动化</span><h1>定时任务</h1></div>
 </div>
 {flash}
 <div class="card section">
@@ -167,7 +167,7 @@ pub async fn page(cx: &Cx) -> Result<Html<String>> {
     </form>
 </div>
 <div class="card section">
-  <div class="section-title"><h2>最近执行记录</h2><span class="muted small">最多保留 100 条</span></div>
+  <div class="section-title"><h2>最近执行记录</h2></div>
   {run_rows}
 </div>"#,
         flash = render::flash(query.msg.as_deref(), query.err.as_deref()),

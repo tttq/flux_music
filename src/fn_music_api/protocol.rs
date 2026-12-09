@@ -120,6 +120,15 @@ impl QueryMap {
             .map(|(_, value)| value.as_str())
     }
 
+    /// 官方 App / 第三方客户端的历史字段名并不统一，按顺序取第一个非空值。
+    pub fn get_any(&self, keys: &[&str]) -> Option<&str> {
+        keys.iter().find_map(|key| {
+            self.get(key)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
+    }
+
     pub fn get_u32(&self, key: &str) -> Option<u32> {
         self.get(key).and_then(|value| value.trim().parse().ok())
     }
@@ -155,8 +164,21 @@ pub struct Paging {
 
 impl Paging {
     pub fn from_query(query: &QueryMap) -> Self {
-        let page = query.get_u32("page").unwrap_or(1).max(1);
-        let size = query.get_u32("size").unwrap_or(50).clamp(1, 500);
+        let page = query
+            .get_u32("page")
+            .or_else(|| query.get_u32("pageNo"))
+            .or_else(|| query.get_u32("page_no"))
+            .unwrap_or(1)
+            .max(1);
+        let size = query
+            .get_u32("size")
+            .or_else(|| query.get_u32("limit"))
+            .or_else(|| query.get_u32("pageSize"))
+            .or_else(|| query.get_u32("page_size"))
+            .or_else(|| query.get_u32("perPage"))
+            .or_else(|| query.get_u32("per_page"))
+            .unwrap_or(50)
+            .clamp(1, 500);
         Self { page, size }
     }
 
@@ -173,14 +195,19 @@ impl Paging {
     }
 }
 
-/// 统一的分页响应体：`{list, total, sort, hasMore}`。
+/// 统一的分页响应体：`{list, items, total, sort, hasMore}`。
+///
+/// 官方 Web 前端读 `list`，部分桌面/移动客户端读 `items`。两个字段同时
+/// 下发，避免客户端因为分页字段名不同把搜索结果当成空列表。
 pub fn page_body<T: serde::Serialize>(
     items: &[T],
     total: usize,
     sort: &str,
     has_more: bool,
 ) -> Value {
+    let items = serde_json::to_value(items).unwrap_or_else(|_| Value::Array(Vec::new()));
     json!({
+        "items": items.clone(),
         "list": items,
         "total": total,
         "sort": sort,

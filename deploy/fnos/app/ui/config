@@ -12,7 +12,24 @@
       "icon": "images/icon_{0}.png",
       "type": "iframe",
       "port": "3080",
-      "url": "/"
+      "url": "/",
+      "fnDomain": "flux-music"
+    },
+    "flux-music.fnid": {
+      "noDisplay": true,
+      "allUsers": true,
+      "fileTypes": [],
+      "control": {
+        "accessPerm": "readonly",
+        "portPerm": "hidden",
+        "pathPerm": "hidden",
+        "fullUrlPerm": "hidden"
+      },
+      "protocol": "http",
+      "title": "Flux Music (FN ID)",
+      "icon": "images/icon_{0}.png",
+      "type": "url",
+      "url": "/music"
     }
   }
 }

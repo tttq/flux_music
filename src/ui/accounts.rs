@@ -182,7 +182,7 @@ pub async fn page(cx: &Cx) -> Result<Html<String>> {
 
     let body = format!(
         r#"<div class="page-head">
-  <div><span class="eyebrow"><span class="eyebrow-dot"></span>账号与凭据</span><h1>账号管理</h1><p>粘贴 Cookie 自动识别昵称与会员等级；每个平台通过下拉框直接选择当前登录账号，不再需要优先级。</p></div>
+  <div><span class="eyebrow"><span class="eyebrow-dot"></span>账号与凭据</span><h1>账号管理</h1></div>
 </div>
 {flash}
 <div class="card section">
@@ -208,7 +208,7 @@ pub async fn page(cx: &Cx) -> Result<Html<String>> {
   </div>
   <div class="card">
     <h2>快捷登录</h2>
-    <p class="sub">QQ 音乐与网易云在页面内扫码；微信会打开官方登录窗口，完成后自动读取 Cookie 并保存账号。</p>
+    <p class="sub">QQ 音乐、网易云和微信都在页面内扫码，不再启动本机浏览器。</p>
     <div class="actions" style="flex-wrap:wrap;margin-bottom:12px">
       <form hx-post="/accounts/qr/create" hx-target='#qr-panel' hx-swap="innerHTML">
         <input type="hidden" name="platform" value="qqmusic">
@@ -218,25 +218,15 @@ pub async fn page(cx: &Cx) -> Result<Html<String>> {
         <input type="hidden" name="platform" value="netease">
         <button class="btn">网易云扫码</button>
       </form>
-      <form hx-post="/accounts/official/start" hx-target='#qr-panel' hx-swap="innerHTML">
-        <input type="hidden" name="method" value="wechat">
+      <form hx-post="/accounts/qr/create" hx-target='#qr-panel' hx-swap="innerHTML">
+        <input type="hidden" name="platform" value="wechat">
         <button class="btn">微信扫码</button>
       </form>
     </div>
     <div id="qr-panel"></div>
-    <p class="muted small" style="margin-top:14px">微信扫码会启动本机 Edge 或 Chrome 的独立窗口；登录完成后程序只读取 QQ 音乐相关 Cookie，并自动关闭窗口。若服务部署在远程 NAS，请在电脑浏览器登录后使用右侧 Cookie 方式。</p>
+    <p class="muted small" style="margin-top:14px">微信扫码会直接显示微信官方二维码，扫码确认后自动读取 QQ 音乐 Cookie 并保存账号。</p>
     <p class="muted small" style="margin-top:8px">QQ 音乐网页端目前只提供 QQ / 微信登录，没有公开的手机号短信登录接口；手机号登录需要 QQ 音乐开放平台 SDK 资质，当前版本不提供。</p>
   </div>
-</div>
-<div class="card section">
-  <h2>账号说明</h2>
-  <dl class="kv">
-    <dt>账号选择</dt><dd>每个平台独立保存当前登录账号，切换后立即用于下载、会员音质和歌单读取</dd>
-    <dt>会员识别</dt><dd>添加账号时自动读取平台会员状态；会员到期后重新登录即可刷新</dd>
-    <dt>失败处理</dt><dd>请求失败不会删除 Cookie；可在下拉框切换同一平台的其他账号后重试</dd>
-    <dt>加密密钥</dt><dd>来自配置文件 <span class="mono">basic.encrypt_key</span>，修改后需重新添加账号</dd>
-    <dt>QQ 扫码</dt><dd>使用 QQ 手机版扫码，确认后自动换取 <span class="mono">uin</span> + <span class="mono">qm_keyst</span>；微信通过官方浏览器窗口读取 Cookie</dd>
-  </dl>
 </div>"#,
         flash = render::flash(query.msg.as_deref(), query.err.as_deref()),
         count = accounts.len(),
@@ -375,14 +365,24 @@ pub struct QrCreateForm {
 #[route(POST "/accounts/qr/create")]
 pub async fn qr_create(cx: &Cx, Form(form): Form<QrCreateForm>) -> Result<Html<String>> {
     let state = app(cx);
-    let platform = MusicPlatform::from_str(form.platform.trim()).unwrap_or(MusicPlatform::Netease);
-    if !matches!(platform, MusicPlatform::Netease | MusicPlatform::QQMusic) {
+    let is_wechat = form.platform.trim().eq_ignore_ascii_case("wechat");
+    let platform = if is_wechat {
+        MusicPlatform::QQMusic
+    } else {
+        MusicPlatform::from_str(form.platform.trim()).unwrap_or(MusicPlatform::Netease)
+    };
+    if !is_wechat && !matches!(platform, MusicPlatform::Netease | MusicPlatform::QQMusic) {
         return Ok(Html(
             r#"<div class="alert error">该平台暂不支持扫码登录，请手动粘贴 Cookie。</div>"#
                 .to_string(),
         ));
     }
-    match state.qr.create(platform).await {
+    let session = if is_wechat {
+        state.qr.create_wechat().await
+    } else {
+        state.qr.create(platform).await
+    };
+    match session {
         Ok(session) => {
             let poll_url = format!(
                 "/accounts/qr/poll?key={}",
@@ -394,17 +394,25 @@ pub async fn qr_create(cx: &Cx, Form(form): Form<QrCreateForm>) -> Result<Html<S
                     crate::providers::encode_query(&session.url)
                 )
             });
-            let (title, hint, alt) = match platform {
-                MusicPlatform::QQMusic => (
-                    "使用 QQ 手机版扫码",
-                    "二维码 5 分钟内有效。扫码后请在手机上确认登录。",
-                    "QQ 音乐登录二维码",
-                ),
-                _ => (
-                    "使用网易云音乐 App 扫码",
-                    "二维码 5 分钟内有效。也可复制链接在手机打开。",
-                    "网易云登录二维码",
-                ),
+            let (title, hint, alt) = if is_wechat {
+                (
+                    "使用微信扫一扫",
+                    "二维码约 2 分钟内有效。扫码后请在手机上确认登录。",
+                    "微信登录二维码",
+                )
+            } else {
+                match platform {
+                    MusicPlatform::QQMusic => (
+                        "使用 QQ 手机版扫码",
+                        "二维码约 2 分钟内有效。扫码后请在手机上确认登录。",
+                        "QQ 音乐登录二维码",
+                    ),
+                    _ => (
+                        "使用网易云音乐 App 扫码",
+                        "二维码约 5 分钟内有效。也可复制链接在手机打开。",
+                        "网易云登录二维码",
+                    ),
+                }
             };
             let link = if session.url.is_empty() {
                 String::new()
@@ -466,6 +474,7 @@ pub async fn qr_poll(cx: &Cx) -> Result<Html<String>> {
         .get(&key)
         .map(|session| session.platform)
         .unwrap_or(MusicPlatform::Netease);
+    let platform_key = state.qr.platform_key(&key).unwrap_or("netease");
     match state.qr.poll(&key).await {
         Ok(QrLoginState::Waiting) => Ok(Html(format!(
             r#"<div id="qr-status" hx-get="{}" hx-trigger="every 2s" hx-swap="outerHTML"><span class="badge busy">等待扫码…</span></div>"#,
@@ -475,10 +484,10 @@ pub async fn qr_poll(cx: &Cx) -> Result<Html<String>> {
             r#"<div id="qr-status" hx-get="{}" hx-trigger="every 2s" hx-swap="outerHTML"><span class="badge warn">已扫码，请在手机上确认</span></div>"#,
             render::attr(&poll_url)
         ))),
-        Ok(QrLoginState::Expired) => Ok(Html(
-            r#"<div id="qr-status"><span class="badge bad">二维码已过期，请重新生成</span></div>"#
-                .to_string(),
-        )),
+        Ok(QrLoginState::Expired) => Ok(Html(format!(
+            r##"<div id="qr-status"><span class="badge bad">二维码已过期</span> <form hx-post="/accounts/qr/create" hx-target="#qr-panel" hx-swap="innerHTML" style="display:inline"><input type="hidden" name="platform" value="{}"><button class="btn small">重新生成</button></form></div>"##,
+            render::esc(platform_key)
+        ))),
         Ok(QrLoginState::Confirmed { cookie, nickname }) => {
             let profile = match state.providers.profile_for_cookie(platform, &cookie).await {
                 Ok(profile) => profile,
@@ -573,6 +582,10 @@ pub async fn official_poll(cx: &Cx) -> Result<Html<String>> {
         "/accounts/official/poll?key={}",
         crate::providers::encode_query(&key)
     );
+    let method = state
+        .official_login
+        .method(&key)
+        .unwrap_or(OfficialLoginMethod::Wechat);
     match state.official_login.poll(&key).await {
         Ok(OfficialLoginState::Waiting) => Ok(Html(format!(
             r#"<div id="official-status" hx-get="{}" hx-trigger="every 2s" hx-swap="outerHTML"><span class="badge busy">等待官方登录完成…</span></div>"#,
@@ -606,10 +619,16 @@ pub async fn official_poll(cx: &Cx) -> Result<Html<String>> {
                 ))),
             }
         }
-        Ok(OfficialLoginState::Expired) => Ok(Html(
-            r#"<div id="official-status"><span class="badge bad">官方登录窗口已超时，请重新打开</span></div>"#
-                .to_string(),
-        )),
+        Ok(OfficialLoginState::Expired) => {
+            let method_key = match method {
+                OfficialLoginMethod::Wechat => "wechat",
+                OfficialLoginMethod::Phone => "phone",
+            };
+            Ok(Html(format!(
+                r##"<div id="official-status"><span class="badge bad">官方登录窗口已超时</span> <form hx-post="/accounts/official/start" hx-target="#qr-panel" hx-swap="innerHTML" style="display:inline"><input type="hidden" name="method" value="{}"><button class="btn small">重新打开</button></form></div>"##,
+                method_key
+            )))
+        }
         Ok(OfficialLoginState::Failed(message)) => Ok(Html(format!(
             r#"<div id="official-status"><span class="badge bad">登录失败</span> <span class="small">{}</span></div>"#,
             render::esc(&message)

@@ -102,7 +102,7 @@ pub async fn page(cx: &Cx) -> Result<Html<String>> {
 
     let body = format!(
         r#"<div class="page-head">
-  <div><span class="eyebrow"><span class="eyebrow-dot"></span>下载队列</span><h1>下载任务</h1><p>按歌单分组查看进度，支持取消、重试、继续与删除记录。已完成记录只清除列表，不删除文件；失败记录会连同失败信息和未完成缓存一起清除。</p></div>
+  <div><span class="eyebrow"><span class="eyebrow-dot"></span>下载队列</span><h1>下载任务</h1></div>
   <div class="actions">
     <a class="btn" href="{refresh_href}" title="立即刷新任务列表和统计">刷新进度</a>
     <form method="post" action="/tasks/retry-failed" class="inline-form" data-task-action><button class="btn">重试失败任务</button></form>
@@ -121,7 +121,7 @@ pub async fn page(cx: &Cx) -> Result<Html<String>> {
 <div class="card section">
   <div class="toolbar">
     <div class="filters">{chips}</div>
-    <form method="get" action="/tasks" class="actions">
+    <form method="get" action="/tasks" class="actions" hx-get="/tasks/rows" hx-target='#task-table' hx-swap="outerHTML" hx-trigger="submit, change">
       <input type="hidden" name="status" value="{status}">
       <select name="batch" style="min-width:260px"><option value="">全部歌单批次</option>{batch_options}</select>
       <button class="btn small">筛选</button>
@@ -166,25 +166,163 @@ pub async fn fragment(cx: &Cx) -> Result<Html<String>> {
 }
 
 async fn render_table(state: &AppState, status: &str, batch: &str) -> String {
+    let refresh = format!(
+        r#"data-task-refresh="/tasks/rows?status={}&batch={}""#,
+        render::attr(status),
+        render::attr(batch)
+    );
+
+    // 默认只渲染歌单批次汇总。以前这里一次取 600 条任务并把所有行都塞进
+    // HTML，1468 条任务时每 4 秒替换一次 700KB 的表格，浏览器主线程会被
+    // 直接拖死，看起来就是“点什么都卡、接口一直转圈”。
+    if batch.is_empty() {
+        return render_batch_overview(state, status, &refresh).await;
+    }
+
     let mut tasks = state
         .tasks
         .list(&TaskQuery {
             status: Some(status.to_string()),
-            batch_id: if batch.is_empty() {
-                None
-            } else {
-                Some(batch.to_string())
-            },
-            limit: 600,
+            batch_id: Some(batch.to_string()),
+            limit: 1000,
             offset: 0,
         })
         .await
         .unwrap_or_default();
     // 旧版本留下的任务可能还没有 target_path。这里按当前命名模板补一个
     // 展示用预计路径，避免升级后历史任务一直显示“等待解析路径”。
+    fill_preview_paths(state, &mut tasks);
+    if tasks.is_empty() {
+        return format!(
+            r#"<div id="task-table" {}>{}</div>"#,
+            refresh,
+            render::empty_state(
+                "没有符合条件的任务",
+                "调整筛选条件，或在首页粘贴歌单链接开始下载。"
+            )
+        );
+    }
+    render_task_groups(&tasks, &refresh)
+}
+
+async fn render_batch_overview(state: &AppState, status: &str, refresh: &str) -> String {
+    let batches = state.tasks.batches(200).await.unwrap_or_default();
+    if batches.is_empty() {
+        return format!(
+            r#"<div id="task-table" {refresh}>{}</div>"#,
+            render::empty_state(
+                "没有符合条件的任务",
+                "调整筛选条件，或在首页粘贴歌单链接开始下载。"
+            )
+        );
+    }
+    let label = status_label(status);
+
+    let mut html = format!(r#"<div id="task-table" {refresh}>"#);
+    let mut rendered = 0usize;
+    for batch in &batches {
+        let count = batch_status_count(batch, status);
+        if status != "all" && count == 0 {
+            continue;
+        }
+        rendered += 1;
+        let finished = batch.completed + batch.failed + batch.skipped + batch.cancelled;
+        let percent = if batch.total == 0 {
+            0.0
+        } else {
+            (finished as f64 / batch.total as f64 * 100.0).clamp(0.0, 100.0)
+        };
+        let href = format!(
+            "/tasks?status={}&batch={}#task-table",
+            crate::providers::encode_query(status),
+            crate::providers::encode_query(&batch.batch_id)
+        );
+        html.push_str(&format!(
+            r#"<details class="batch" open>
+  <summary>
+    <span class="batch-name">{name}</span>
+    <span class="pill mono">{batch_id}</span>
+    <span class="muted small">{total} 首</span>
+    <span class="muted small">{completed} 完成</span>
+    {active_pill}{paused_pill}{failed_pill}
+  </summary>
+  <div class="batch-toolbar">
+    <form method="post" action="/tasks/batch/{batch_id}/pause" class="inline-form" data-task-action><button class="btn small">暂停批次</button></form>
+    <form method="post" action="/tasks/batch/{batch_id}/resume" class="inline-form" data-task-action><button class="btn small">继续批次</button></form>
+    <form method="post" action="/tasks/batch/{batch_id}/cancel" class="inline-form" data-task-action><button class="btn small danger" onclick="return confirm('取消该批次所有未完成任务？')">取消未完成</button></form>
+    <a class="btn small" href="{href}">查看 {count} 首明细</a>
+  </div>
+  <div class="batch-progress" style="padding:0 14px 10px">
+    <div class="progress-track" style="height:7px"><div class="progress-fill" style="width:{percent:.1}%"></div></div>
+    <div class="muted small" style="margin-top:5px">{finished}/{total} 已结束 · {percent:.0}%</div>
+  </div>
+</details>"#,
+            name = render::esc(&batch.playlist_name),
+            batch_id = render::attr(&batch.batch_id),
+            total = batch.total,
+            completed = batch.completed,
+            active_pill = if batch.active > 0 {
+                format!(r#"<span class="badge busy">{} 进行中</span>"#, batch.active)
+            } else {
+                String::new()
+            },
+            paused_pill = if batch.paused > 0 {
+                format!(r#"<span class="badge">{} 暂停</span>"#, batch.paused)
+            } else {
+                String::new()
+            },
+            failed_pill = if batch.failed > 0 {
+                format!(r#"<span class="badge bad">{} 失败</span>"#, batch.failed)
+            } else {
+                String::new()
+            },
+            count = count,
+            href = render::attr(&href),
+            finished = finished,
+            percent = percent,
+        ));
+    }
+    if rendered == 0 {
+        return format!(
+            r#"<div id="task-table" {refresh}>{}</div>"#,
+            render::empty_state(
+                &format!("没有{label}任务"),
+                "调整筛选条件，或在首页粘贴歌单链接开始下载。"
+            )
+        );
+    }
+    html.push_str("</div>");
+    html
+}
+
+fn batch_status_count(batch: &crate::storage::task_repo::TaskBatch, status: &str) -> u64 {
+    match status {
+        "completed" => batch.completed,
+        "failed" => batch.failed,
+        "active" => batch.active,
+        "paused" => batch.paused,
+        "skipped" => batch.skipped,
+        "cancelled" => batch.cancelled,
+        _ => batch.total,
+    }
+}
+
+fn status_label(status: &str) -> &'static str {
+    match status {
+        "completed" => "已完成",
+        "failed" => "失败",
+        "active" => "进行中",
+        "paused" => "暂停",
+        "skipped" => "已跳过",
+        "cancelled" => "已取消",
+        _ => "全部",
+    }
+}
+
+fn fill_preview_paths(state: &AppState, tasks: &mut [DownloadTask]) {
     if let Ok(paths) = state.config.resolved_paths() {
         let config = state.config.snapshot();
-        for task in &mut tasks {
+        for task in tasks {
             if task.target_path.is_none() {
                 if let Ok(destination) = resolve_destination(
                     &config,
@@ -200,38 +338,20 @@ async fn render_table(state: &AppState, status: &str, batch: &str) -> String {
             }
         }
     }
+}
 
-    let refresh = format!(
-        r#"data-task-refresh="/tasks/rows?status={}&batch={}""#,
-        render::attr(status),
-        render::attr(batch)
-    );
-
-    if tasks.is_empty() {
-        return format!(
-            r#"<div id="task-table" {}>{}</div>"#,
-            refresh,
-            render::empty_state(
-                "没有符合条件的任务",
-                "调整筛选条件，或在首页粘贴歌单链接开始下载。"
-            )
-        );
-    }
-
+fn render_task_groups(tasks: &[DownloadTask], refresh: &str) -> String {
     let mut order: Vec<String> = Vec::new();
     let mut groups: std::collections::HashMap<String, Vec<&DownloadTask>> =
         std::collections::HashMap::new();
-    for task in &tasks {
+    for task in tasks {
         if !groups.contains_key(&task.batch_id) {
             order.push(task.batch_id.clone());
         }
         groups.entry(task.batch_id.clone()).or_default().push(task);
     }
 
-    let mut html = format!(
-        r#"<div id="task-table" {refresh}><div class="muted small" style="margin-bottom:10px">共 {count} 个任务</div>"#,
-        count = tasks.len()
-    );
+    let mut html = format!(r#"<div id="task-table" {refresh}>"#);
     for batch_id in order {
         let group = &groups[&batch_id];
         let playlist_name = group
@@ -288,12 +408,13 @@ async fn render_table(state: &AppState, status: &str, batch: &str) -> String {
     <form method="post" action="/tasks/batch/{batch_id}/pause" class="inline-form" data-task-action><button class="btn small">暂停批次</button></form>
     <form method="post" action="/tasks/batch/{batch_id}/resume" class="inline-form" data-task-action><button class="btn small">继续批次</button></form>
     <form method="post" action="/tasks/batch/{batch_id}/cancel" class="inline-form" data-task-action><button class="btn small danger" onclick="return confirm('取消该批次所有未完成任务？')">取消未完成</button></form>
+    <a class="btn small" href="/tasks#task-table">返回歌单列表</a>
   </div>
   <div class="batch-progress" style="padding:0 14px 10px">
     <div class="progress-track" style="height:7px"><div class="progress-fill" style="width:{batch_percent:.1}%"></div></div>
     <div class="muted small" style="margin-top:5px">{finished}/{total} 已结束 · {batch_percent:.0}%</div>
   </div>
-  <div class="table-scroll"><table><thead><tr><th class="check"><span class="sr-only">选择</span></th><th>歌曲</th><th>音源 / 音质</th><th style="width:210px">进度</th><th>状态</th><th>保存路径</th><th class="nowrap">操作</th></tr></thead><tbody>{rows}</tbody></table></div>
+  <div class="table-scroll task-table-wrap"><table class="task-table"><thead><tr><th class="check"><span class="sr-only">选择</span></th><th class="task-title-col">歌曲</th><th class="task-source-col">音源 / 音质</th><th class="task-progress-col">进度</th><th class="task-status-col">状态</th><th class="task-error-col">错误信息</th><th class="task-path-col">保存路径</th><th class="task-actions-col">操作</th></tr></thead><tbody>{rows}</tbody></table></div>
 </details>"#,
             name = render::esc(&playlist_name),
             batch_id = render::attr(&batch_id),
@@ -338,15 +459,6 @@ fn task_row(task: &DownloadTask) -> String {
             )
         })
         .unwrap_or_else(|| r#"<span class="muted">等待解析路径</span>"#.to_string());
-    let path_note = if task.target_path.is_some()
-        && matches!(
-            task.status,
-            DownloadStatus::Pending | DownloadStatus::Resolving
-        ) {
-        r#"<div class="muted small" style="margin-top:3px">预计路径，解析完成后自动确认</div>"#
-    } else {
-        ""
-    };
     let actions = if matches!(task.status, DownloadStatus::Paused) {
         format!(
             r#"<form method="post" action="/tasks/{id}/resume" class="inline-form" data-task-action><button class="btn small">继续</button></form><form method="post" action="/tasks/{id}/cancel" class="inline-form" data-task-action><button class="btn small danger">取消</button></form>"#,
@@ -374,23 +486,36 @@ fn task_row(task: &DownloadTask) -> String {
     let error = task
         .error
         .as_deref()
+        .map(str::trim)
+        .filter(|error| !error.is_empty())
         .map(|error| {
+            let display = error
+                .rfind("官方接口：")
+                .map(|index| error[index + "官方接口：".len()..].trim())
+                .filter(|tail| !tail.is_empty())
+                .unwrap_or(error);
             format!(
-                r#"<div class="small" style="color:#b33;max-width:280px" title="{}">{}</div>"#,
+                r#"<div class="task-error" title="{}">{}</div>"#,
                 render::attr(error),
-                render::esc(&error.chars().take(70).collect::<String>())
+                render::esc(display)
             )
         })
-        .unwrap_or_default();
+        .unwrap_or_else(|| r#"<span class="muted">—</span>"#.to_string());
+    let progress = if matches!(task.status, DownloadStatus::Failed { .. }) {
+        r#"<span class="muted">—</span>"#.to_string()
+    } else {
+        render::progress_bar(&task.status)
+    };
     format!(
         r#"<tr>
 <td class="check"><input type="checkbox" class="task-select" name="task_ids" value="{id}" form="task-delete-form" aria-label="选择任务" onchange="updateTaskSelection()"></td>
-<td><strong>{title}</strong>{error}<div class="muted small">{artist} · {album}</div></td>
-<td><span class="small">{source}</span><div class="muted small">{quality} · {platform}</div></td>
-<td>{progress}</td>
-<td>{status}</td>
-<td>{path}{path_note}</td>
-<td>{actions}</td>
+<td class="task-title-cell"><strong>{title}</strong><div class="muted small">{artist} · {album}</div></td>
+<td class="task-source-cell"><span class="small">{source}</span><div class="muted small">{quality} · {platform}</div></td>
+<td class="task-progress-cell">{progress}</td>
+<td class="task-status-cell">{status}</td>
+<td class="task-error-cell">{error}</td>
+<td class="task-path-cell">{path}</td>
+<td class="task-actions-cell">{actions}</td>
 </tr>"#,
         id = render::attr(&task.id.to_string()),
         title = render::esc(&task.track.title),
@@ -399,10 +524,10 @@ fn task_row(task: &DownloadTask) -> String {
         source = render::esc(source),
         quality = task.quality.short_label(),
         platform = task.track.platform.label(),
-        progress = render::progress_bar(&task.status),
+        progress = progress,
         status = render::status_badge(&task.status),
+        error = error,
         path = path,
-        path_note = path_note,
         actions = actions,
     )
 }

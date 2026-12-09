@@ -1,7 +1,7 @@
 # 飞牛 NAS 部署脚本：把 FPK 传到 NAS 并安装，然后验证飞牛音乐协议兼容层。
 #
 # 用法（Windows PowerShell，需要 SSH 免密可用）：
-#   .\deploy-nas.ps1 -NasHost 192.168.1.3 -Fpk ..\..\dist\fnos\flux_music-1.0.5-fnos-x86.fpk
+#   .\deploy-nas.ps1 -NasHost 192.168.1.3 -Fpk ..\..\dist\fnos\flux_music-1.0.6-fnos-x86.fpk
 #
 # 免密前置：在 NAS 上执行一次
 #   mkdir -p ~/.ssh && echo 'ssh-ed25519 AAAA... flux-music-deploy' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys

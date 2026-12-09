@@ -24,6 +24,8 @@ pub struct AppConfig {
     pub download: DownloadConfig,
     pub source_repo: SourceRepoConfig,
     pub network: NetworkConfig,
+    /// 音乐库文件（尤其是飞牛远程挂载的网盘）播放时的本地分块缓存。
+    pub playback_cache: PlaybackCacheConfig,
     /// GitHub Release based version checks and optional self update.
     pub update: UpdateConfig,
     /// Optional integration with the fnOS Music server.  When enabled, Flux
@@ -55,6 +57,7 @@ impl Default for AppConfig {
             download: DownloadConfig::default(),
             source_repo: SourceRepoConfig::default(),
             network: NetworkConfig::default(),
+            playback_cache: PlaybackCacheConfig::default(),
             update: UpdateConfig::default(),
             fn_music: FnMusicConfig::default(),
             fn_music_server: FnMusicServerConfig::default(),
@@ -407,6 +410,9 @@ pub struct FnMusicServerConfig {
     pub nas_redirect_uri: String,
     /// 兼容层对外展示的服务器名。
     pub server_name: String,
+    /// 手机端访问本服务使用的地址（FN Connect / DDNS / 反向代理）。
+    /// 留空时客户端直接使用它填入的服务器地址。
+    pub public_url: String,
     /// 是否校验官方客户端的 `authx` 签名。默认不校验，官方服务端同样默认不强制。
     pub verify_signature: bool,
 }
@@ -423,6 +429,7 @@ impl Default for FnMusicServerConfig {
             nas_base_url: String::new(),
             nas_redirect_uri: String::new(),
             server_name: "Flux Music".to_string(),
+            public_url: String::new(),
             verify_signature: false,
         }
     }
@@ -470,6 +477,18 @@ impl FnMusicServerConfig {
         }
     }
 
+    /// 手机端使用的公开地址，去掉首尾空白与末尾的斜杠。
+    ///
+    /// 旧版设置页把 `/flux-music` 当作推荐路径；1.0.20 起官方协议统一使用
+    /// `/music`，这里把历史配置自动对齐，避免 `sys/config` 把客户端带偏。
+    pub fn public_url(&self) -> String {
+        let value = self.public_url.trim().trim_end_matches('/');
+        match value.strip_suffix("/flux-music") {
+            Some(base) => format!("{base}/music"),
+            None => value.to_string(),
+        }
+    }
+
     /// 兼容层的服务器标识，保持稳定。
     pub fn server_guid(&self) -> String {
         crate::fn_music_api::protocol::md5_hex(&format!(
@@ -502,6 +521,59 @@ impl Default for NetworkConfig {
             ],
             max_redirects: 8,
         }
+    }
+}
+
+/// 本地音乐库文件的播放缓存。
+///
+/// 飞牛把远程网盘挂载成本地目录后，直接按 Range 读文件会受网盘随机读延迟
+/// 影响；这里按固定分块把读过的数据落到 NAS 本地磁盘，并在播放时预读后续
+/// 分块，第二次播放和拖动进度条都走本地缓存。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PlaybackCacheConfig {
+    /// 是否启用音乐库文件的分块播放缓存。
+    pub enabled: bool,
+    /// 缓存目录；留空时使用数据目录下的 `library-cache`。
+    pub dir: String,
+    /// 缓存总上限（MB），0 表示不限制。
+    pub max_size_mb: u64,
+    /// 每个分块的大小（KB）。
+    pub chunk_size_kb: u64,
+    /// 播放一个分块后继续预读的分块数。
+    pub read_ahead_chunks: u64,
+    /// 是否也缓存本地磁盘文件（默认只缓存与数据目录不同设备的远程挂载）。
+    pub cache_local_files: bool,
+}
+
+impl Default for PlaybackCacheConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            dir: String::new(),
+            max_size_mb: 2048,
+            chunk_size_kb: 1024,
+            read_ahead_chunks: 4,
+            cache_local_files: false,
+        }
+    }
+}
+
+impl PlaybackCacheConfig {
+    pub fn chunk_size_bytes(&self) -> u64 {
+        self.chunk_size_kb.clamp(64, 16 * 1024) * 1024
+    }
+
+    pub fn max_bytes(&self) -> u64 {
+        if self.max_size_mb == 0 {
+            u64::MAX
+        } else {
+            self.max_size_mb.saturating_mul(1024 * 1024)
+        }
+    }
+
+    pub fn read_ahead(&self) -> usize {
+        self.read_ahead_chunks.min(32) as usize
     }
 }
 

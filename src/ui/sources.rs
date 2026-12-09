@@ -42,7 +42,7 @@ fn badge(status: SourceStatus) -> String {
     format!(r#"<span class="badge {}">{}</span>"#, class, status.label())
 }
 
-fn matrix_panel(matrix: Option<&SourceTestMatrix>, source_count: usize) -> String {
+fn matrix_panel(matrix: Option<&SourceTestMatrix>) -> String {
     let default_targets = [
         ("wy", "晴天"),
         ("tx", "发如雪"),
@@ -114,7 +114,7 @@ fn matrix_panel(matrix: Option<&SourceTestMatrix>, source_count: usize) -> Strin
                 ));
             }
             format!(
-                r#"<div class="matrix-summary">最近测试 {time} · 可用 <strong>{usable}</strong> / {total} 个音源 · 可用优先，按评分从高到低</div>
+                r#"<div class="matrix-summary">最近测试 {time} · 可用 <strong>{usable}</strong> / {total} 个音源</div>
 <div class="table-scroll matrix-table"><table><thead><tr>{header}</tr></thead><tbody>{rows}</tbody></table></div>"#,
                 time = matrix.created_at.format("%m-%d %H:%M"),
                 usable = matrix.usable,
@@ -135,13 +135,12 @@ fn matrix_panel(matrix: Option<&SourceTestMatrix>, source_count: usize) -> Strin
       <input type="text" id="matrix-custom-keyword" placeholder="追加自定义歌曲 / 歌手（可选）" aria-label="自定义测试歌曲">
     </div>
     <input type="hidden" name="targets" id="matrix-targets">
-    <div class="actions" style="margin-top:14px"><button class="btn primary">开始一键测试</button><span class="muted small">{source_count} 个音源 × 多首目标歌曲，可能需要 3–6 分钟</span></div>
+    <div class="actions" style="margin-top:14px"><button class="btn primary">开始一键测试</button></div>
   </form>
   {result}
 </div>"#,
         choices = choices,
         result = result,
-        source_count = source_count,
     )
 }
 
@@ -152,7 +151,6 @@ pub async fn page(cx: &Cx) -> Result<Html<String>> {
     let stats = state.engine.stats().await.unwrap_or_default();
     let today = today_completed(&state).await;
     let sources = state.sources_repo.list().await.unwrap_or_default();
-    let cfg = state.config.snapshot();
 
     let sync_note = state
         .source_service
@@ -168,7 +166,7 @@ pub async fn page(cx: &Cx) -> Result<Html<String>> {
 
     let body = format!(
         r#"<div class="page-head">
-  <div><span class="eyebrow"><span class="eyebrow-dot"></span>音源仓库</span><h1>音源管理</h1><p>普通播放优先走 LX 高音质源；只有登录账号具备 VIP 时才优先官方源。修改后自动热更新。</p></div>
+  <div><span class="eyebrow"><span class="eyebrow-dot"></span>音源仓库</span><h1>音源管理</h1></div>
   <div class="actions">
     <form method="post" action="/sources/sync" class="inline-form" onsubmit="return confirm('从 pdone 仓库同步全部音源？将按设置的并发数并行下载并健康检查，可明显缩短耗时。')"><button class="btn primary">同步 pdone 仓库</button></form>
   </div>
@@ -177,13 +175,13 @@ pub async fn page(cx: &Cx) -> Result<Html<String>> {
 {sync_note}
 {matrix_panel}
 <div class="grid cols-3">
-  <div class="card stat-card"><div class="stat-label">LX 音源</div><div class="stat-value">{lx_count}</div><div class="stat-foot">已导入脚本数量</div></div>
-  <div class="card stat-card"><div class="stat-label">可用</div><div class="stat-value">{usable}</div><div class="stat-foot">通过健康测试</div></div>
-  <div class="card stat-card"><div class="stat-label">官方音源</div><div class="stat-value">2</div><div class="stat-foot">网易云 · QQ 音乐</div></div>
+  <div class="card stat-card"><div class="stat-label">LX 音源</div><div class="stat-value">{lx_count}</div></div>
+  <div class="card stat-card"><div class="stat-label">可用</div><div class="stat-value">{usable}</div></div>
+  <div class="card stat-card"><div class="stat-label">官方音源</div><div class="stat-value">2</div></div>
 </div>
 <div class="card section">
   <details class="source-admin">
-    <summary><strong>音源维护</strong> <span class="muted small">{lx_count} 个音源 · 展开后可启用/禁用</span></summary>
+    <summary><strong>音源维护</strong> <span class="badge muted">{lx_count} 个</span></summary>
     {source_table}
   </details>
 </div>
@@ -202,43 +200,18 @@ pub async fn page(cx: &Cx) -> Result<Html<String>> {
       <div class="full"><label class="field">脚本内容</label><textarea id="source-script" name="script" required style="min-height:220px;font-family:ui-monospace,Consolas,monospace;font-size:12px" placeholder="/* LX Music source script */" oninput="scheduleSourcePreview()"></textarea></div>
       <input type="hidden" name="file_name" id="source-file-name">
     </div>
-    <div id="source-preview" class="source-preview"><span class="muted small">选择文件或粘贴脚本后，点击“解析信息”查看识别结果。</span></div>
+    <div id="source-preview" class="source-preview"></div>
     <div class="actions" style="margin-top:14px">
       <button class="btn" type="button" onclick="previewSourceScript()">解析信息</button>
       <button class="btn primary">导入并测试</button>
-      <span class="muted small">导入后会立即执行一次完整健康测试</span>
     </div>
   </form>
-</div>
-<div class="card section">
-  <h2>官方源说明</h2>
-  <dl class="kv">
-    <dt>请求间隔</dt><dd>{interval} 秒</dd>
-    <dt>请求超时</dt><dd>{timeout} 秒</dd>
-    <dt>健康测试</dt><dd>优先使用音源自带搜索；仅取链音源用平台目录样本测试任一已声明音质</dd>
-    <dt>手动测试</dt><dd>先按平台搜索歌曲，选中后测试该歌曲的 320k / 无损取链；只生成报告，不改变音源状态，也不会自动回滚</dd>
-    <dt>自动回滚</dt><dd>{rollback}</dd>
-    <dt>自动更新</dt><dd>{auto_update} · {cron}</dd>
-  </dl>
 </div>"#,
         flash = render::flash(query.msg.as_deref(), query.err.as_deref()),
-        matrix_panel = matrix_panel(matrix.as_ref(), sources.len()),
+        matrix_panel = matrix_panel(matrix.as_ref()),
         source_table = source_table(&sources),
         lx_count = sources.len(),
         usable = sources.iter().filter(|source| source.is_usable()).count(),
-        interval = cfg.network.min_request_interval,
-        timeout = cfg.network.request_timeout,
-        rollback = if cfg.source_repo.auto_rollback {
-            "开启"
-        } else {
-            "关闭"
-        },
-        auto_update = if cfg.source_repo.auto_update {
-            "开启"
-        } else {
-            "关闭"
-        },
-        cron = render::esc(&cfg.source_repo.update_cron),
     );
 
     Ok(Html(render::shell(

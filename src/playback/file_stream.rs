@@ -13,7 +13,7 @@ use topcoat::{
     Result,
 };
 
-use crate::error::AppError;
+use crate::{error::AppError, playback::local_cache::LocalFileCache};
 
 /// 按扩展名推断 Content-Type。
 pub fn content_type_for(ext: &str) -> &'static str {
@@ -75,6 +75,101 @@ pub async fn stream_audio_file(
     }
 
     let body_stream = tokio_util::io::ReaderStream::new(file.take(length))
+        .map_ok(http_body::Frame::data)
+        .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) });
+    let body = Body::new(http_body_util::StreamBody::new(body_stream));
+    let mut builder = Response::builder()
+        .status(if partial {
+            StatusCode::PARTIAL_CONTENT
+        } else {
+            StatusCode::OK
+        })
+        .header("content-type", content_type_for(ext))
+        .header("content-length", length.to_string())
+        .header("accept-ranges", "bytes")
+        .header("cache-control", cache_control);
+    if partial {
+        builder = builder.header("content-range", format!("bytes {start}-{end}/{size}"));
+    }
+    Ok(builder
+        .body(body)
+        .map_err(|error| AppError::internal(format!("构建{label}响应失败：{error}")))?)
+}
+
+/// 带本地分块缓存的本地音频流。
+///
+/// 命中远程挂载文件缓存时优先从缓存出流；缓存尚未填充的块会按 Range 需要的
+/// 顺序从源文件读取并写入本地，同时后台预读后续块。`cache` 为 `None` 或文件
+/// 位于本地磁盘时退化为普通 `stream_audio_file`。
+#[allow(clippy::too_many_arguments)]
+pub async fn stream_audio_file_cached(
+    cx: &Cx,
+    path: &Path,
+    ext: &str,
+    cache_control: &str,
+    label: &str,
+    cache: Option<&LocalFileCache>,
+    force_cache: bool,
+    fast_start: bool,
+) -> Result<Response> {
+    let Some(cache) = cache.filter(|cache| cache.enabled()) else {
+        return stream_audio_file(cx, path, ext, cache_control, label).await;
+    };
+    let Some(entry) = (if force_cache {
+        cache.entry_for_always(path).await?
+    } else {
+        cache.entry_for(path).await?
+    }) else {
+        cache.note_miss();
+        return stream_audio_file(cx, path, ext, cache_control, label).await;
+    };
+    cache.note_hit();
+
+    if entry.is_complete() {
+        return stream_audio_file(cx, &entry.data_path, ext, cache_control, label).await;
+    }
+
+    let size = entry.size;
+    let range = headers(cx)
+        .get("range")
+        .and_then(|value| value.to_str().ok());
+    let (start, end, partial) = if let Some(range) = range {
+        match parse_byte_range(range, size) {
+            Some((start, end)) => (start, end, true),
+            None => {
+                return Ok(Response::builder()
+                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header("content-range", format!("bytes */{size}"))
+                    .body(Body::empty())
+                    .map_err(|error| {
+                        AppError::internal(format!("构建{label}响应失败：{error}"))
+                    })?);
+            }
+        }
+    } else {
+        (0, size.saturating_sub(1), false)
+    };
+    let length = if size == 0 { 0 } else { end - start + 1 };
+
+    // 第一次播放还没有任何分块时，直接从源文件出流，避免为了凑满 1 MB
+    // 首块而让手机端一直停在“加载中”；同时后台预读首块附近的分块。
+    if fast_start && entry.cached_chunks() == 0 {
+        let index = start / entry.chunk_size;
+        let fill_entry = entry.clone();
+        tokio::spawn(async move {
+            let _ = fill_entry.ensure_chunk(index).await;
+        });
+        cache.prefetch(&entry, index);
+        return stream_audio_file(cx, path, ext, cache_control, label).await;
+    }
+
+    // 先把首块准备好再发响应头，避免播放器拿到 200 后长时间等不到字节。
+    let first_chunk = start / entry.chunk_size;
+    entry.ensure_chunk(first_chunk).await?;
+    cache.prefetch(&entry, first_chunk);
+
+    let body_stream = cache
+        .read_stream(entry, start, end)
         .map_ok(http_body::Frame::data)
         .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) });
     let body = Body::new(http_body_util::StreamBody::new(body_stream));

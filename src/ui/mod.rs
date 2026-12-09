@@ -8,6 +8,7 @@ pub mod player;
 pub mod playlists;
 pub mod render;
 pub mod schedule;
+pub mod search;
 pub mod settings;
 pub mod sources;
 pub mod tasks;
@@ -27,6 +28,8 @@ pub fn router(state: AppState) -> Router {
         .route(auth::logout)
         .route(auth::update_credentials)
         .route(home::dashboard)
+        .route(search::page)
+        .route(search::download)
         .route(home::preview)
         .route(home::download)
         .route(tasks::page)
@@ -90,11 +93,17 @@ pub fn router(state: AppState) -> Router {
         .route(accounts::official_poll)
         .route(settings::page)
         .route(settings::save)
+        .route(settings::create_user)
+        .route(settings::edit_user)
+        .route(settings::delete_user)
         .route(settings::reset_paths)
         .route(settings::clear_music_index)
         .route(settings::rebuild_music_index)
         .route(settings::sync_playlists)
         .route(settings::save_fn_music)
+        .route(settings::save_fn_music_server)
+        .route(settings::save_playback_cache)
+        .route(settings::clear_playback_cache)
         .route(settings::test_fn_music)
         .route(settings::sync_fn_music)
         .route(settings::save_update)

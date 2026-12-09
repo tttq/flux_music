@@ -12,6 +12,9 @@ PID_FILE="${PKG_VAR}/flux-music.pid"
 LOG_FILE="${PKG_VAR}/flux-music.log"
 PORT="${TRIM_SERVICE_PORT:-3080}"
 APP_NAME="flux-music"
+# 官方飞牛音乐卸载后，fnOS nginx 仍把 /music 反代到该 socket。
+# 1.0.23 起 Flux 直接监听同一路径，替代官方音乐服务。
+COMPAT_SOCKET="${FLUX_MUSIC_COMPAT_SOCKET:-/var/run/trim_music.socket}"
 
 # The settings page may have moved config.toml. Fall back to the install-time
 # location for older packages that predate the config-path state file.
@@ -80,18 +83,25 @@ start() {
     fi
     mkdir -p "${PKG_VAR}" "${PKG_ETC}" 2>/dev/null || true
     rotate_log
+    # 1.0.30 起 FPK 自带裁剪版静态 ffmpeg，不再依赖 NAS 系统是否安装
+    # ffmpeg；用户显式设置 FLUX_FFMPEG 时仍以用户设置为准。
+    if [ -z "${FLUX_FFMPEG:-}" ] && [ -x "${APP_HOME}/ffmpeg" ]; then
+        export FLUX_FFMPEG="${APP_HOME}/ffmpeg"
+    fi
     cd "${APP_HOME}" || return 1
     if command -v setsid >/dev/null 2>&1; then
         setsid "${BIN}" \
             --config "${CONFIG}" \
             --data-dir "${PKG_VAR}" \
             --bind-address "0.0.0.0:${PORT}" \
+            --compat-socket "${COMPAT_SOCKET}" \
             >> "${LOG_FILE}" 2>&1 < /dev/null &
     else
         nohup "${BIN}" \
             --config "${CONFIG}" \
             --data-dir "${PKG_VAR}" \
             --bind-address "0.0.0.0:${PORT}" \
+            --compat-socket "${COMPAT_SOCKET}" \
             >> "${LOG_FILE}" 2>&1 < /dev/null &
     fi
     echo $! > "${PID_FILE}"

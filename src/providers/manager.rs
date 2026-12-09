@@ -870,6 +870,46 @@ impl ProviderManager {
             }
         }
 
+        // The track's own platform can be VIP-only or geo-restricted. Try the
+        // other official platform anonymously before giving up; this keeps
+        // most playlist/search playback working without a paid account.
+        let cross_platform = match track.platform {
+            MusicPlatform::QQMusic => Some(MusicPlatform::Netease),
+            MusicPlatform::Netease => Some(MusicPlatform::QQMusic),
+            _ => None,
+        };
+        if let Some(platform) = cross_platform {
+            if let Some(provider) = self.official_provider(platform) {
+                match self.find_matching_platform_track(platform, track).await {
+                    Ok(Some(candidate)) => {
+                        let lease = self.acquire(platform).await;
+                        match self
+                            .resolve_official(&provider, &candidate, quality, lease.as_ref(), true)
+                            .await
+                        {
+                            Ok(stream) => {
+                                if let Some(lease) = lease.as_ref() {
+                                    self.report_success(&Some(lease.clone())).await;
+                                }
+                                return Ok(stream);
+                            }
+                            Err(error) => errors.push(format!(
+                                "{} 跨平台：{}",
+                                platform.label(),
+                                error.user_message()
+                            )),
+                        }
+                    }
+                    Ok(None) => errors.push(format!("{} 跨平台：未找到同一首歌", platform.label())),
+                    Err(error) => errors.push(format!(
+                        "{} 跨平台搜索：{}",
+                        platform.label(),
+                        error.user_message()
+                    )),
+                }
+            }
+        }
+
         Err(AppError::provider(if errors.is_empty() {
             "没有可用的音源".to_string()
         } else {
@@ -1151,8 +1191,9 @@ impl ProviderManager {
         platform: MusicPlatform,
         chart_name: &str,
     ) -> Result<Vec<Track>> {
+        let chart_name = chart_name.trim();
         if platform == MusicPlatform::Netease {
-            let id = match chart_name.trim() {
+            let id = match chart_name {
                 "新歌榜" => Some("3779629"),
                 "飙升榜" => Some("19723756"),
                 "原创榜" => Some("2884035"),
@@ -1161,6 +1202,26 @@ impl ProviderManager {
                     .iter()
                     .find(|(name, _)| *name == other)
                     .map(|(_, id)| *id),
+            };
+            if let Some(id) = id {
+                return Ok(self.playlist_detail(platform, id).await?.tracks);
+            }
+        }
+        if platform == MusicPlatform::QQMusic {
+            // QQ 榜单不是普通歌单：热歌 26 / 新歌 27 / 飙升 62 / 流行指数 4。
+            // 以前这里直接回退到搜索“热歌榜”三个字，下载到的当然不是榜单歌曲。
+            let name = chart_name
+                .strip_prefix("QQ 音乐")
+                .or_else(|| chart_name.strip_prefix("QQ音乐"))
+                .unwrap_or(chart_name)
+                .trim();
+            let id = match name {
+                "热歌榜" | "热歌" | "" => Some("26"),
+                "新歌榜" | "新歌" => Some("27"),
+                "飙升榜" | "飙升" => Some("62"),
+                "流行指数榜" | "流行榜" | "流行指数" => Some("4"),
+                "26" | "27" | "62" | "4" => Some(name),
+                _ => None,
             };
             if let Some(id) = id {
                 return Ok(self.playlist_detail(platform, id).await?.tracks);

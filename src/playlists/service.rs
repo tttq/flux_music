@@ -8,8 +8,8 @@ use std::{
 use crate::{
     accounts::service::AccountService,
     core::{
-        merge_csv_track, parse_netease_csv, parse_playlist_refs, MusicPlatform, Playlist,
-        PlaylistOrigin, SavedPlaylist,
+        merge_csv_track, parse_netease_csv, parse_playlist_refs, qq_chart_order, MusicPlatform,
+        Playlist, PlaylistOrigin, SavedPlaylist,
     },
     error::{AppError, Result},
     providers::manager::ProviderManager,
@@ -345,12 +345,88 @@ impl PlaylistService {
         })
     }
 
+    /// Pulls the latest snapshot for one of the four public QQ charts.
+    /// Unlike `detail`, this never returns the cached snapshot: the local
+    /// chart playlist must be refreshed even after it already has tracks.
+    pub async fn refresh_default_chart(&self, remote_id: &str) -> Result<SavedPlaylist> {
+        let saved = self
+            .repo
+            .find_unique(
+                MusicPlatform::QQMusic,
+                remote_id,
+                PlaylistOrigin::Imported,
+                "",
+            )
+            .await?
+            .ok_or_else(|| AppError::NotFound(format!("默认榜单不存在：{remote_id}")))?;
+        let playlist = self
+            .providers
+            .playlist_detail(MusicPlatform::QQMusic, remote_id)
+            .await?;
+        let mut updated = saved;
+        updated.name = playlist.name;
+        updated.cover_url = playlist.cover_url.or(updated.cover_url);
+        updated.creator = playlist.creator;
+        updated.description = playlist.description;
+        updated.track_count = playlist.tracks.len() as u32;
+        updated.tracks = playlist.tracks;
+        updated.last_synced_at = Some(chrono::Local::now());
+        updated.updated_at = chrono::Local::now();
+        self.repo.upsert(&updated).await
+    }
+
+    /// Refresh all four QQ charts and return the playlists that now have songs.
+    pub async fn refresh_default_charts(&self) -> Vec<(SavedPlaylist, Result<SavedPlaylist>)> {
+        let mut out = Vec::new();
+        for (id, name, _) in crate::core::QQ_DEFAULT_CHARTS {
+            let result = self.refresh_default_chart(id).await;
+            match &result {
+                Ok(playlist) => tracing::info!(
+                    chart = %name,
+                    tracks = playlist.tracks.len(),
+                    "QQ 音乐默认榜单已刷新"
+                ),
+                Err(error) => tracing::warn!(chart = %name, %error, "刷新 QQ 音乐默认榜单失败"),
+            }
+            match result {
+                Ok(playlist) => out.push((playlist.clone(), Ok(playlist))),
+                Err(error) => {
+                    // 保留旧快照也可以下载，只是本次刷新失败；调用方按错误记录。
+                    if let Ok(Some(old)) = self
+                        .repo
+                        .find_unique(MusicPlatform::QQMusic, id, PlaylistOrigin::Imported, "")
+                        .await
+                    {
+                        out.push((old, Err(error)));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub async fn detail(&self, id: &str) -> Result<SavedPlaylist> {
         let saved = self
             .repo
             .get(id)
             .await?
             .ok_or_else(|| AppError::NotFound("歌单不存在".to_string()))?;
+        // 默认榜单是“活歌单”：打开时如果快照超过 10 分钟就强制拉一次。
+        // 以前有 tracks 就直接返回缓存，导致榜单永远停在第一次导入时的歌。
+        if qq_chart_order(saved.platform, &saved.remote_id).is_some() {
+            let stale = saved
+                .last_synced_at
+                .map(|at| chrono::Local::now().signed_duration_since(at).num_minutes() >= 10)
+                .unwrap_or(true);
+            if stale {
+                match self.refresh_default_chart(&saved.remote_id).await {
+                    Ok(refreshed) => return Ok(refreshed),
+                    Err(error) => {
+                        tracing::warn!(playlist = %saved.name, %error, "打开默认榜单时刷新失败，使用旧快照");
+                    }
+                }
+            }
+        }
         if !saved.tracks.is_empty() {
             return Ok(saved);
         }

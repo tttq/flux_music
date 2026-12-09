@@ -134,7 +134,6 @@ fn login_form(next: &str, username: &str) -> String {
 
 fn setup_form(
     config: &AppConfig,
-    config_path: &str,
     default_root: &str,
     needs_path: bool,
     needs_auth: bool,
@@ -144,11 +143,9 @@ fn setup_form(
         fields.push_str(&format!(
             r#"<div class="field-row"><label class="field" for="setup-root">音乐库存储路径</label>
     <input id="setup-root" type="text" name="download_root" value="{value}" placeholder="{placeholder}" autocomplete="off" required>
-    <div class="muted small" style="margin-top:5px">填写存放音乐文件的目录（绝对路径）。保存前服务会临时使用 <span class="mono">{fallback}</span>。</div>
   </div>"#,
             value = render::attr(&config.paths.download_root),
             placeholder = render::attr(default_root),
-            fallback = render::esc(default_root),
         ));
     }
     if needs_auth {
@@ -158,7 +155,6 @@ fn setup_form(
   </div>
   <div class="field-row"><label class="field" for="setup-password">登录密码</label>
     <input id="setup-password" type="password" name="password" autocomplete="new-password" minlength="8" required>
-    <div class="muted small" style="margin-top:5px">至少 8 个字符，建议直接生成随机密码。</div>
   </div>
   <div class="field-row"><label class="field" for="setup-confirm">确认密码</label>
     <input id="setup-confirm" type="password" name="confirm" autocomplete="new-password" minlength="8" required>
@@ -173,7 +169,6 @@ fn setup_form(
     format!(
         r#"<form method="post" action="/setup" onsubmit="return validateSetup(this)">
   {fields}
-  <div class="muted small" style="margin:10px 0 14px">保存后会写入 <span class="mono">{path}</span>，下次启动直接使用，不再要求初始化。</div>
   <button class="btn primary" type="submit" style="width:100%">保存并进入 Flux Music</button>
 </form>
 <script>
@@ -207,7 +202,6 @@ function validateSetup(form) {{
 }}
 </script>"#,
         fields = fields,
-        path = render::esc(config_path),
     )
 }
 
@@ -226,10 +220,8 @@ pub async fn login_page(cx: &Cx) -> Result<Html<String>> {
     let body = format!(
         r#"<div class="auth-brand"><span class="auth-logo">♪</span><div><strong>Flux Music</strong><span>本地音乐工作台</span></div></div>
 <h1>登录</h1>
-<p class="sub">使用配置文件中的账号密码进入。登录状态会在当前浏览器保持。</p>
 {flash}
-{form}
-<p class="auth-hint">账号密码在 <span class="mono">config.toml</span> 的 <span class="mono">[auth]</span> 中配置，登录后可在系统设置里修改。</p>"#,
+{form}"#,
         flash = render::flash(query.msg.as_deref(), query.err.as_deref()),
         form = login_form(&next, &config.auth.username),
     );
@@ -283,24 +275,14 @@ pub async fn setup_page(cx: &Cx) -> Result<Html<String>> {
                 .map(|paths| paths.download_root.to_string_lossy().to_string())
         })
         .unwrap_or_else(|| "./downloads".to_string());
-    let config_path = state.config.config_path().display().to_string();
     let query = query_params::<AuthQuery>(cx)?;
-    let subtitle = match (needs_path, needs_auth) {
-        (true, true) => "首次使用请确认音乐库存储路径，并设置登录账号和密码。保存后写入配置文件，之后启动直接使用。",
-        (true, false) => "首次使用请确认音乐库存储路径。保存后写入配置文件，之后启动直接使用。",
-        (false, true) => "首次使用请设置登录账号和密码。保存后写入配置文件，之后启动直接使用。",
-        (false, false) => "",
-    };
     let body = format!(
         r#"<div class="auth-brand"><span class="auth-logo">♪</span><div><strong>Flux Music</strong><span>本地音乐工作台</span></div></div>
 <h1>初始化 Flux Music</h1>
-<p class="sub">{subtitle}</p>
 {flash}
-{form}
-<p class="auth-hint">也可以跳过本页，直接在 <span class="mono">config.toml</span> 的 <span class="mono">[paths]</span> 与 <span class="mono">[auth]</span> 中填写后重启应用。</p>"#,
-        subtitle = render::esc(subtitle),
+{form}"#,
         flash = render::flash(query.msg.as_deref(), query.err.as_deref()),
-        form = setup_form(&config, &config_path, &default_root, needs_path, needs_auth),
+        form = setup_form(&config, &default_root, needs_path, needs_auth),
     );
     Ok(Html(render::auth_page("初始化", &body)))
 }
@@ -486,7 +468,11 @@ fn is_public(path: &str) -> bool {
 
 /// 飞牛音乐兼容层的路径。这些接口自带 `music-token` 鉴权，不走 Web 会话。
 fn is_fn_music_api(path: &str) -> bool {
-    path.starts_with("/api/v1/") || path.starts_with("/music/")
+    path.starts_with("/api/v1/")
+        || path.starts_with("/music/")
+        || path == "/music"
+        || path.starts_with("/flux-music/")
+        || path == "/flux-music"
 }
 
 fn is_api_like(path: &str) -> bool {

@@ -38,6 +38,10 @@ pub struct TaskBatch {
     pub total: u64,
     pub completed: u64,
     pub failed: u64,
+    pub active: u64,
+    pub paused: u64,
+    pub skipped: u64,
+    pub cancelled: u64,
     pub created_at: Option<DateTime<Local>>,
 }
 
@@ -224,6 +228,10 @@ impl TaskRepo {
                    COUNT(*) AS total,
                    SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed,
                    SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
+                   SUM(CASE WHEN status IN ('pending','resolving','downloading','writing_tag') THEN 1 ELSE 0 END) AS active,
+                   SUM(CASE WHEN status = 'paused' THEN 1 ELSE 0 END) AS paused,
+                   SUM(CASE WHEN status = 'skipped' THEN 1 ELSE 0 END) AS skipped,
+                   SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled,
                    MIN(created_at) AS created_at
             FROM download_tasks
             GROUP BY batch_id
@@ -243,6 +251,10 @@ impl TaskRepo {
                 total: row.try_get::<i64, _>("total")? as u64,
                 completed: row.try_get::<i64, _>("completed")? as u64,
                 failed: row.try_get::<i64, _>("failed")? as u64,
+                active: row.try_get::<i64, _>("active")? as u64,
+                paused: row.try_get::<i64, _>("paused")? as u64,
+                skipped: row.try_get::<i64, _>("skipped")? as u64,
+                cancelled: row.try_get::<i64, _>("cancelled")? as u64,
                 created_at: parse_timestamp(created.as_deref()),
             });
         }
@@ -375,8 +387,10 @@ mod tests {
 
         let batches = repo.batches(10).await.unwrap();
         assert_eq!(batches.len(), 1);
-        assert_eq!(batches[0].total, 2);
         assert_eq!(batches[0].completed, 1);
+        assert_eq!(batches[0].active, 1);
+        assert_eq!(batches[0].paused, 0);
+        assert_eq!(batches[0].total, 2);
     }
 
     #[tokio::test]

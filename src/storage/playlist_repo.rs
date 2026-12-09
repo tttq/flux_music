@@ -130,6 +130,19 @@ impl PlaylistRepo {
         rows.into_iter().map(map_playlist).collect()
     }
 
+    /// 兼容层列出用户能看到的全部本地歌单（导入歌单 + 账号歌单）。
+    pub async fn list_all(&self, limit: u32) -> Result<Vec<SavedPlaylist>> {
+        let limit = limit.clamp(1, 500) as i64;
+        let rows = sqlx::query(
+            r#"SELECT * FROM playlists
+               ORDER BY updated_at DESC LIMIT ?1"#,
+        )
+        .bind(limit)
+        .fetch_all(&self.db.pool)
+        .await?;
+        rows.into_iter().map(map_playlist).collect()
+    }
+
     pub async fn list_for_account(
         &self,
         platform: MusicPlatform,

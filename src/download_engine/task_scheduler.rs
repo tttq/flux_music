@@ -7,6 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use lofty::file::AudioFile;
 use parking_lot::Mutex;
 use reqwest::Client;
 use tokio::{
@@ -117,6 +118,10 @@ pub struct DownloadEngine {
     playlist_files: Option<Arc<PlaylistFiles>>,
     download_gate: Arc<Mutex<DynamicSemaphore>>,
     resolve_gate: Arc<Mutex<DynamicSemaphore>>,
+    /// 限制同时进入 run_task 的任务数。1093 个任务全部一启动就写一次
+    /// SQLite、查一次索引、抢解析名额，会让搜索、设置、任务列表全部
+    /// 排队。这里只放少量任务进入执行，其余保持 pending。
+    start_gate: Arc<Mutex<DynamicSemaphore>>,
     cache: PlaybackCache,
 }
 
@@ -154,6 +159,9 @@ impl DownloadEngine {
             resolve_gate: Arc::new(Mutex::new(DynamicSemaphore::new(Self::resolve_permits(
                 permits,
             )))),
+            start_gate: Arc::new(Mutex::new(DynamicSemaphore::new(Self::start_permits(
+                permits,
+            )))),
             cache,
         })
     }
@@ -168,6 +176,10 @@ impl DownloadEngine {
     /// very large download concurrency setting.
     fn resolve_permits(download_permits: usize) -> usize {
         download_permits.clamp(2, 4)
+    }
+
+    fn start_permits(download_permits: usize) -> usize {
+        download_permits.saturating_mul(3).clamp(6, 64)
     }
 
     fn gate_for(gate: &Mutex<DynamicSemaphore>, limit: usize) -> Arc<Semaphore> {
@@ -267,7 +279,7 @@ impl DownloadEngine {
                 options.quality,
                 options.custom_dir.clone(),
             );
-            if let Some(entry) = self.index.find(track, options.quality) {
+            if let Some(entry) = self.index.find_checked(track, options.quality).await? {
                 // Exact song + quality already exists.  This is a completed
                 // task, not a skipped one: the caller asked for a download and
                 // the library already satisfies it.
@@ -343,6 +355,38 @@ impl DownloadEngine {
     }
 
     async fn run_task(&self, mut task: DownloadTask, cancel: CancellationToken) {
+        let start_gate = Self::gate_for(
+            &self.start_gate,
+            Self::start_permits(self.config.snapshot().download.max_concurrent.max(1) as usize),
+        );
+        let _start_permit = tokio::select! {
+            _ = cancel.cancelled() => {
+                if self.paused.lock().contains(&task.id) {
+                    task.status = DownloadStatus::Paused;
+                    task.error = Some("任务已暂停，可随时继续".to_string());
+                } else {
+                    task.finish(DownloadStatus::Cancelled);
+                    if let Ok(paths) = self.config.resolved_paths() {
+                        cleanup_task_cache(&paths, &task).await;
+                    }
+                }
+                let _ = self.tasks.update(&task).await;
+                self.cancels.lock().remove(&task.id);
+                self.paused.lock().remove(&task.id);
+                let _ = self.events.send(TaskEvent::from_task(&task));
+                return;
+            }
+            permit = start_gate.acquire_owned() => match permit {
+                Ok(permit) => permit,
+                Err(_) => {
+                    task.fail("下载执行队列已关闭");
+                    let _ = self.tasks.update(&task).await;
+                    self.cancels.lock().remove(&task.id);
+                    self.paused.lock().remove(&task.id);
+                    return;
+                }
+            },
+        };
         let configured_attempts = self
             .config
             .snapshot()
@@ -513,29 +557,48 @@ impl DownloadEngine {
             let size = std::fs::metadata(&destination.path)
                 .map(|meta| meta.len())
                 .unwrap_or(0);
-            if let Err(error) = self
-                .index
-                .record_task(
-                    task,
-                    &destination.path,
+            let existing_secs = probe_duration(&destination.path).unwrap_or(0);
+            if crate::library::index::looks_like_short_preview(
+                task.track.duration_secs,
+                existing_secs,
+            ) {
+                tracing::warn!(
+                    path = %destination.path.display(),
+                    actual = existing_secs,
+                    expected = task.track.duration_secs,
+                    "已有文件是试听片段，删除后重新下载"
+                );
+                if let Err(error) = fs::remove_file(&destination.path).await {
+                    tracing::warn!(path = %destination.path.display(), %error, "删除过短的已有音频失败");
+                }
+                if let Err(error) = fs::remove_file(&destination.lyric_path).await {
+                    tracing::debug!(path = %destination.lyric_path.display(), %error, "删除试听片段歌词失败");
+                }
+            } else {
+                if let Err(error) = self
+                    .index
+                    .record_task(
+                        task,
+                        &destination.path,
+                        size,
+                        crate::library::index::quality_from_path(&destination.path, stream.quality),
+                        "existing-file",
+                    )
+                    .await
+                {
+                    tracing::warn!(path = %destination.path.display(), %error, "登记已有音乐索引失败");
+                }
+                task.finish(DownloadStatus::Completed {
+                    path: destination.path.to_string_lossy().to_string(),
                     size,
-                    crate::library::index::quality_from_path(&destination.path, stream.quality),
-                    "existing-file",
-                )
-                .await
-            {
-                tracing::warn!(path = %destination.path.display(), %error, "登记已有音乐索引失败");
+                });
+                self.tasks.update(task).await?;
+                self.emit(task);
+                if let Some(files) = &self.playlist_files {
+                    files.notify_change();
+                }
+                return Ok(());
             }
-            task.finish(DownloadStatus::Completed {
-                path: destination.path.to_string_lossy().to_string(),
-                size,
-            });
-            self.tasks.update(task).await?;
-            self.emit(task);
-            if let Some(files) = &self.playlist_files {
-                files.notify_change();
-            }
-            return Ok(());
         }
 
         let download_gate = Self::gate_for(
@@ -680,6 +743,17 @@ impl DownloadEngine {
         cancel: &CancellationToken,
         actual_quality: Quality,
     ) -> Result<()> {
+        if let Some(actual_secs) = probe_duration(staged) {
+            if crate::library::index::looks_like_short_preview(
+                task.track.duration_secs,
+                actual_secs,
+            ) {
+                let _ = fs::remove_file(staged).await;
+                return Err(AppError::provider(format!(
+                    "下载到的文件只有 {actual_secs} 秒，明显短于歌曲预期时长，疑似试听片段"
+                )));
+            }
+        }
         task.status = DownloadStatus::WritingTag;
         self.tasks.update(task).await?;
         self.emit(task);
@@ -725,6 +799,14 @@ impl DownloadEngine {
         if let Some(lyric) = lyric_text {
             if let Err(error) = write_lyric(&destination.lyric_path, &lyric) {
                 tracing::warn!(path = %destination.lyric_path.display(), %error, "写入歌词失败");
+            }
+        } else {
+            // 同一路径覆盖旧文件时，旧 .lrc 会继续被官方 App 当成新歌的歌词，
+            // 表现为“放 A 显示 B 的歌词”。没有新歌词就清掉旧侧车。
+            if let Err(error) = fs::remove_file(&destination.lyric_path).await {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(path = %destination.lyric_path.display(), %error, "清理旧歌词文件失败");
+                }
             }
         }
         if let Some(bytes) = cover_bytes {
@@ -1125,6 +1207,18 @@ impl DownloadEngine {
     }
 }
 
+/// 读取实际音频时长。下载完成后用它识别 30 秒试听片段；读不出来时
+/// 返回 `None`，交给原有的文件大小/索引逻辑，不误杀正常文件。
+fn probe_duration(path: &Path) -> Option<u32> {
+    let tagged = lofty::read_from_path(path).ok()?;
+    let duration = tagged.properties().duration();
+    if duration.is_zero() {
+        None
+    } else {
+        Some(duration.as_secs().min(u64::from(u32::MAX)) as u32)
+    }
+}
+
 /// Per-task cache directory.  A completed song is published and then only its
 /// own directory is removed; another concurrent download keeps its own path.
 fn task_cache_dir(paths: &ResolvedPaths, task: &DownloadTask) -> PathBuf {
@@ -1446,7 +1540,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let track = Track::new("1", MusicPlatform::Netease, "晴天", "周杰伦");
+        let track = Track::new("1", MusicPlatform::Netease, "晴天", "周杰伦").with_duration(1);
         let tasks = engine
             .enqueue(&[track], EnqueueOptions::new("测试歌单", Quality::Lossless))
             .await
@@ -1495,7 +1589,7 @@ mod tests {
 
         let again = engine
             .enqueue(
-                &[Track::new("1", MusicPlatform::Netease, "晴天", "周杰伦")],
+                &[Track::new("1", MusicPlatform::Netease, "晴天", "周杰伦").with_duration(1)],
                 EnqueueOptions::new("另一个歌单", Quality::Lossless),
             )
             .await
@@ -1561,7 +1655,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let track = Track::new("4", MusicPlatform::Netease, "跨盘歌曲", "歌手");
+        let track = Track::new("4", MusicPlatform::Netease, "跨盘歌曲", "歌手").with_duration(1);
         let tasks = engine
             .enqueue(&[track], EnqueueOptions::new("跨盘测试", Quality::Lossless))
             .await
@@ -1614,7 +1708,7 @@ mod tests {
         });
         let manager = Arc::new(ProviderManager::new(vec![provider], None, Duration::ZERO));
         let cache = PlaybackCache::new(dir.path().join("cache"));
-        let track = Track::new("3", MusicPlatform::Netease, "缓存歌曲", "歌手");
+        let track = Track::new("3", MusicPlatform::Netease, "缓存歌曲", "歌手").with_duration(1);
         cache.put_for_test(&track, Quality::Lossless, "wav", "wy", &body);
         let engine = DownloadEngine::new(
             config,
@@ -1677,7 +1771,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let track = Track::new("2", MusicPlatform::Netease, "搁浅", "周杰伦");
+        let track = Track::new("2", MusicPlatform::Netease, "搁浅", "周杰伦").with_duration(2);
         let tasks = engine
             .enqueue(&[track], EnqueueOptions::new("暂停测试", Quality::Lossless))
             .await

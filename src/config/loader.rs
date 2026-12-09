@@ -89,7 +89,7 @@ impl ConfigManager {
     pub fn replace(&self, new_config: AppConfig) -> Result<Vec<String>> {
         validate(&new_config)?;
         let resolved = paths::resolve_paths(&new_config, &self.config_dir)?;
-        paths::ensure_paths_ready(&resolved)?;
+        paths::ensure_all_paths_ready(&resolved)?;
         save_to_file(&new_config, &self.path)?;
 
         let old = self.data.read().clone();

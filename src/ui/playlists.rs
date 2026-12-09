@@ -294,17 +294,6 @@ pub async fn page(cx: &Cx) -> Result<Html<String>> {
       <div class="actions" style="margin-top:14px"><button class="btn primary">导入 CSV</button></div>
     </form>
   </div>
-  <div class="card">
-    <h2>导入规则</h2>
-    <dl class="kv">
-      <dt>默认榜单</dt><dd>QQ 音乐热歌、新歌、飙升、流行指数榜，无需登录，打开后自动同步</dd>
-      <dt>支持链接</dt><dd>网易云歌单、QQ 音乐歌单、taoge 分享链接、<span class="mono">platform:id</span></dd>
-      <dt>CSV 列名</dt><dd>歌名 / 歌曲名称、歌手 / artist、歌曲ID / song_id，专辑和时长可选</dd>
-      <dt>详情补全</dt><dd>优先使用网易云详情；接口失败时保留 CSV 中的歌名、歌手、专辑与时长，音质从 128k 起</dd>
-      <dt>重复导入</dt><dd>同一分享链接会更新歌曲与封面；CSV 每次生成一个新歌单</dd>
-      <dt>账号歌单</dt><dd>只保存列表快照，打开详情时再读取完整歌曲</dd>
-    </dl>
-  </div>
 </div>"#,
         local_count = local_count,
         local = grid(&local_playlists, false),
@@ -317,7 +306,7 @@ pub async fn page(cx: &Cx) -> Result<Html<String>> {
     };
     let body = format!(
         r#"<div class="page-head">
-  <div><span class="eyebrow"><span class="eyebrow-dot"></span>媒体库</span><h1>歌单管理</h1><p>集中管理账号收藏歌单与别人分享的歌单，卡片的封面、作者和曲目数一眼可见。</p></div>
+  <div><span class="eyebrow"><span class="eyebrow-dot"></span>媒体库</span><h1>歌单管理</h1></div>
   <div class="page-actions">
     <a class="btn" href="/">粘贴链接快速下载</a>
   </div>
@@ -600,8 +589,14 @@ pub async fn detail(cx: &Cx) -> Result<Html<String>> {
             default_quality = default_quality.label(),
         );
         for (index, track) in playlist.tracks.iter().enumerate() {
-            let local = local_paths
-                .get(&track.match_key())
+            let local_path = local_paths.get(&track.match_key());
+            let local_guid = local_path
+                .map(|path| {
+                    crate::fn_music_api::library::track_guid(path.to_string_lossy().as_ref())
+                })
+                .unwrap_or_default();
+            let track_json = serde_json::to_string(track).unwrap_or_default();
+            let local = local_path
                 .map(|path| {
                     format!(
                         r#" <span class="badge ok" title="{}">本地</span>"#,
@@ -610,7 +605,7 @@ pub async fn detail(cx: &Cx) -> Result<Html<String>> {
                 })
                 .unwrap_or_default();
             html.push_str(&format!(
-                r#"<tr data-title="{title}" data-artist="{artist}" data-cover="{cover}" data-duration="{duration}">
+                r#"<tr data-title="{title}" data-artist="{artist}" data-cover="{cover}" data-duration="{duration}" data-track-json="{track_json}" data-local-guid="{local_guid}">
 <td class="check"><input class="track-check" type="checkbox" value="{index}" onchange="updateSelectedCount()" aria-label="选择 {title}"></td>
 <td class="track-index"><button class="track-play" type="button" data-index="{index}" aria-label="播放 {title}">▶</button><span class="mono">{number:02}</span></td>
 <td><strong>{title}</strong>{vip}{local}</td>
@@ -624,6 +619,8 @@ pub async fn detail(cx: &Cx) -> Result<Html<String>> {
                 artist = render::attr(&track.artist),
                 cover = render::attr(track.cover_url.as_deref().unwrap_or("")),
                 duration = track.duration_secs,
+                track_json = render::attr(&track_json),
+                local_guid = render::attr(&local_guid),
                 index = index,
                 number = index + 1,
                 vip = if track.vip {
@@ -654,13 +651,16 @@ pub async fn detail(cx: &Cx) -> Result<Html<String>> {
         )
     };
 
-    let delete_html = if playlist.origin == PlaylistOrigin::Imported {
+    let manage_html = if playlist.origin == PlaylistOrigin::Imported {
         format!(
             r#"<form method="post" action="/playlists/{}/delete" class="inline-form" onsubmit="return confirm('删除这个本地歌单及其歌曲快照？已下载文件不会删除。')"><button class="btn danger">删除本地歌单</button></form>"#,
             playlist.id
         )
     } else {
-        String::new()
+        format!(
+            r#"<form method="post" action="/playlists/{}/import-local" class="inline-form"><button class="btn">导入到本地歌单</button></form>"#,
+            render::attr(&playlist.id)
+        )
     };
     let origin_badge = if playlist.origin == PlaylistOrigin::Account {
         r#"<span class="badge ok">账号歌单</span>"#.to_string()
@@ -707,7 +707,7 @@ pub async fn detail(cx: &Cx) -> Result<Html<String>> {
       </form>
       <a class="btn" href="/playlists/{id}/export-m3u8" title="立即刷新本地已有歌曲的歌单文件，供飞牛音乐/Navidrome/Jellyfin 读取">刷新歌单文件</a>
       {fn_music_button}
-      {delete_html}
+      {manage_html}
     </div>
   </div>
 </div>
@@ -754,7 +754,7 @@ pub async fn detail(cx: &Cx) -> Result<Html<String>> {
         quality_options = render::quality_options(state.config.snapshot().download.default_quality),
         play_all = play_all,
         id = playlist.id,
-        delete_html = delete_html,
+        manage_html = manage_html,
         fn_music_button = fn_music_button,
         tracks = tracks,
     );
@@ -1056,7 +1056,7 @@ pub async fn import_local(cx: &Cx) -> Result<SeeOther> {
             Ok(see_other(format!(
                 "/playlists/{}?msg={}",
                 playlist.id,
-                crate::providers::encode_query("已复制为本地歌单，可独立下载与编辑")
+                crate::providers::encode_query("已导入为本地歌单，可直接下载")
             )))
         }
         Err(error) => Ok(see_other(format!(

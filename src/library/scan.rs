@@ -112,7 +112,7 @@ pub fn scan_library(root: &Path) -> ScanReport {
                 continue;
             }
             report.scanned += 1;
-            match scan_file(&path) {
+            match scan_file(&path, root) {
                 Ok(entry) => {
                     let key = (entry.song_key.clone(), entry.quality);
                     match by_identity.get(&key) {
@@ -165,7 +165,7 @@ fn is_audio_path(path: &Path) -> bool {
         .is_some_and(|ext| AUDIO_EXTENSIONS.contains(&ext.as_str()))
 }
 
-fn scan_file(path: &Path) -> std::result::Result<MusicIndexEntry, String> {
+fn scan_file(path: &Path, library_root: &Path) -> std::result::Result<MusicIndexEntry, String> {
     let metadata = std::fs::metadata(path).map_err(|error| error.to_string())?;
     if metadata.len() == 0 {
         return Err("空文件".to_string());
@@ -203,6 +203,10 @@ fn scan_file(path: &Path) -> std::result::Result<MusicIndexEntry, String> {
         bitrate = properties.audio_bitrate();
     }
 
+    if artist == "未知艺术家" || album == "未知专辑" {
+        infer_folder_metadata(path, library_root, &mut artist, &mut album);
+    }
+
     let quality = infer_quality(path, sample_rate, bit_depth, bitrate);
     let ext = path
         .extension()
@@ -227,6 +231,49 @@ fn scan_file(path: &Path) -> std::result::Result<MusicIndexEntry, String> {
         created_at: now.clone(),
         updated_at: now,
     })
+}
+
+fn infer_folder_metadata(
+    path: &Path,
+    library_root: &Path,
+    artist: &mut String,
+    album: &mut String,
+) {
+    let relative = path.strip_prefix(library_root).unwrap_or(path);
+    let mut folders: Vec<&str> = relative
+        .parent()
+        .map(|parent| {
+            parent
+                .components()
+                .filter_map(|component| component.as_os_str().to_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    folders.retain(|name| !name.trim().is_empty());
+    match folders.len() {
+        0 => {}
+        1 => {
+            if artist == "未知艺术家" {
+                *artist = folders[0].to_string();
+            }
+        }
+        2 => {
+            if artist == "未知艺术家" {
+                *artist = folders[0].to_string();
+            }
+            if album == "未知专辑" {
+                *album = folders[1].to_string();
+            }
+        }
+        _ => {
+            if artist == "未知艺术家" {
+                *artist = folders[folders.len() - 2].to_string();
+            }
+            if album == "未知专辑" {
+                *album = folders[folders.len() - 1].to_string();
+            }
+        }
+    }
 }
 
 fn infer_quality(
@@ -296,6 +343,20 @@ mod tests {
         assert_eq!(report.entries[0].artist, "周杰伦");
         assert_eq!(report.entries[0].quality, Quality::Lossless);
         assert!(report.entries[0].path.ends_with("晴天.wav"));
+    }
+
+    #[test]
+    fn missing_tags_fall_back_to_folder_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let song = dir.path().join("周杰伦").join("叶惠美").join("晴天.wav");
+        std::fs::create_dir_all(song.parent().unwrap()).unwrap();
+        std::fs::write(&song, silent_wav(1, 8_000)).unwrap();
+
+        let report = scan_library(dir.path());
+        assert_eq!(report.indexed, 1);
+        assert_eq!(report.entries[0].title, "晴天");
+        assert_eq!(report.entries[0].artist, "周杰伦");
+        assert_eq!(report.entries[0].album, "叶惠美");
     }
 
     #[test]

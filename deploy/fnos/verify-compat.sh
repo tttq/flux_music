@@ -2,7 +2,7 @@
 # 在 fnOS 上安装/升级 Flux Music，并验证飞牛音乐协议兼容层。
 #
 # 用法（在 NAS 上执行）：
-#   bash verify-compat.sh /tmp/flux_music-1.0.5-fnos-x86.fpk [本地端口]
+#   bash verify-compat.sh /tmp/flux_music-1.0.6-fnos-x86.fpk [本地端口]
 #
 # 端口默认 3080（FPK 的 service_port）。脚本做三件事：
 #   1. 用 appcenter-cli 安装 FPK；

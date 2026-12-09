@@ -1,4 +1,4 @@
-﻿//! 曲库视图：把 Flux Music 的音乐索引映射成飞牛音乐的 VO 结构。
+//! 曲库视图：把 Flux Music 的音乐索引映射成飞牛音乐的 VO 结构。
 //!
 //! 官方模型是「共享库 → 音频文件 → 曲目」，Flux Music 的索引是「文件 + 标签」。
 //! 这里按文件一一对应：每个索引条目就是一个飞牛曲目，GUID 由文件绝对路径
@@ -49,15 +49,40 @@ impl Library {
             .find(|entry| track_guid(&entry.path) == guid)
     }
 
+    /// 曲目显示用艺术家：标签缺失时回退到“作者/专辑/文件”目录结构。
+    pub fn display_artist(entry: &MusicIndexEntry) -> String {
+        if !entry.artist.trim().is_empty() && entry.artist != "未知艺术家" {
+            return entry.artist.clone();
+        }
+        Self::path_folder(entry, 2).unwrap_or_else(|| "未知艺术家".to_string())
+    }
+
+    /// 曲目显示用专辑：标签缺失时回退到“作者/专辑/文件”目录结构。
+    pub fn display_album(entry: &MusicIndexEntry) -> String {
+        if !entry.album.trim().is_empty() && entry.album != "未知专辑" {
+            return entry.album.clone();
+        }
+        Self::path_folder(entry, 1).unwrap_or_else(|| "未知专辑".to_string())
+    }
+
+    fn path_folder(entry: &MusicIndexEntry, levels_up: usize) -> Option<String> {
+        let mut path = std::path::Path::new(&entry.path).parent();
+        for _ in 1..levels_up {
+            path = path?.parent();
+        }
+        let name = path?.file_name()?.to_str()?.trim();
+        if name.is_empty() {
+            None
+        } else {
+            Some(name.to_string())
+        }
+    }
+
     /// 按专辑名分组。
     pub fn albums(&self) -> Vec<AlbumGroup<'_>> {
         let mut groups: HashMap<String, Vec<&MusicIndexEntry>> = HashMap::new();
         for entry in &self.entries {
-            let name = if entry.album.trim().is_empty() {
-                "未知专辑".to_string()
-            } else {
-                entry.album.clone()
-            };
+            let name = Self::display_album(entry);
             groups.entry(name).or_default().push(entry);
         }
         let mut albums: Vec<AlbumGroup> = groups
@@ -72,11 +97,7 @@ impl Library {
     pub fn artists(&self) -> Vec<ArtistGroup<'_>> {
         let mut groups: HashMap<String, Vec<&MusicIndexEntry>> = HashMap::new();
         for entry in &self.entries {
-            let name = if entry.artist.trim().is_empty() {
-                "未知艺术家".to_string()
-            } else {
-                entry.artist.clone()
-            };
+            let name = Self::display_artist(entry);
             groups.entry(name).or_default().push(entry);
         }
         let mut artists: Vec<ArtistGroup> = groups
@@ -91,7 +112,12 @@ impl Library {
     pub fn albums_of_artist(&self, artist: &str) -> Vec<AlbumGroup<'_>> {
         self.albums()
             .into_iter()
-            .filter(|album| album.entries.iter().any(|entry| entry.artist == artist))
+            .filter(|album| {
+                album
+                    .entries
+                    .iter()
+                    .any(|entry| Self::display_artist(entry) == artist)
+            })
             .collect()
     }
 }
@@ -113,8 +139,8 @@ pub fn album_vo(name: &str, entries: &[&MusicIndexEntry]) -> Value {
     let artists: Vec<String> = {
         let mut names: Vec<String> = entries
             .iter()
-            .map(|entry| entry.artist.clone())
-            .filter(|value| !value.trim().is_empty())
+            .map(|entry| Library::display_artist(entry))
+            .filter(|value| !value.trim().is_empty() && value != "未知艺术家")
             .collect();
         names.sort();
         names.dedup();
@@ -122,18 +148,22 @@ pub fn album_vo(name: &str, entries: &[&MusicIndexEntry]) -> Value {
     };
     let created = entries
         .iter()
-        .map(|entry| epoch_millis(&entry.created_at))
+        .map(|entry| epoch_millis(&entry.created_at) / 1000)
         .min()
         .unwrap_or_default();
     let updated = entries
         .iter()
-        .map(|entry| epoch_millis(&entry.updated_at))
+        .map(|entry| epoch_millis(&entry.updated_at) / 1000)
         .max()
         .unwrap_or_default();
+    let cover_id = entries
+        .first()
+        .map(|entry| json!(track_guid(&entry.path)))
+        .unwrap_or(Value::Null);
     json!({
         "guid": album_guid(name),
         "name": name,
-        "coverId": Value::Null,
+        "coverId": cover_id,
         "releaseDate": Value::Null,
         "barcode": Value::Null,
         "createdAt": created,
@@ -157,8 +187,18 @@ pub fn artist_vo(name: &str) -> Value {
     })
 }
 
-/// 音频规格。Flux Music 的索引只记录文件大小与扩展名，其余字段留空。
+/// 音频规格。Flux Music 的索引只记录文件大小、时长与扩展名，码率按
+/// `文件字节 * 8 / 时长` 估算。官方 App 会把这个字段直接显示在播放页；
+/// 以前固定写 0，客户端会退回自己的默认档位（常见是 192 kbps），看起来
+/// 像是服务端只给了 192k。这里回填真实平均码率（单位 kbps）。
 pub fn audio_spec(entry: &MusicIndexEntry) -> Value {
+    let duration = u64::from(entry.duration_secs);
+    let bitrate_kbps = entry
+        .file_size
+        .saturating_mul(8)
+        .checked_div(duration)
+        .map(|value| value / 1000)
+        .unwrap_or(0);
     json!({
         "path": entry.path,
         "extension": entry.ext,
@@ -166,7 +206,7 @@ pub fn audio_spec(entry: &MusicIndexEntry) -> Value {
         "size": entry.file_size,
         "sampleRate": 0,
         "bitDepth": 0,
-        "bitrate": 0,
+        "bitrate": bitrate_kbps,
         "channel": 0,
         "channels": 0,
         "codec": entry.ext,
@@ -175,35 +215,27 @@ pub fn audio_spec(entry: &MusicIndexEntry) -> Value {
 
 /// 曲目 VO。
 pub fn track_vo(entry: &MusicIndexEntry, favorite: bool) -> Value {
-    let album_name = if entry.album.trim().is_empty() {
-        "未知专辑"
-    } else {
-        entry.album.as_str()
-    };
-    let artist_name = if entry.artist.trim().is_empty() {
-        "未知艺术家"
-    } else {
-        entry.artist.as_str()
-    };
+    let album_name = Library::display_album(entry);
+    let artist_name = Library::display_artist(entry);
     json!({
         "guid": track_guid(&entry.path),
         "title": entry.title,
-        "coverId": Value::Null,
+        "coverId": track_guid(&entry.path),
         "year": Value::Null,
         "discNo": 0,
         "trackNo": 0,
         "isrc": Value::Null,
         "duration": i64::from(entry.duration_secs) * 1000,
         "isCue": false,
-        "createdAt": epoch_millis(&entry.created_at),
-        "updatedAt": epoch_millis(&entry.updated_at),
-        "album": album_vo(album_name, std::slice::from_ref(&entry)),
-        "artists": [artist_vo(artist_name)],
+        "createdAt": epoch_millis(&entry.created_at) / 1000,
+        "updatedAt": epoch_millis(&entry.updated_at) / 1000,
+        "album": album_vo(&album_name, std::slice::from_ref(&entry)),
+        "artists": [artist_vo(&artist_name)],
         "genres": [],
         "audioSpec": audio_spec(entry),
         "isFavorite": favorite,
         "accessStatus": 0,
-        "hasLyric": false,
+        "hasLyric": true,
     })
 }
 
@@ -227,15 +259,23 @@ pub fn favorite_set(guids: &[String]) -> HashSet<String> {
     guids.iter().cloned().collect()
 }
 
-/// 关键字匹配：标题、艺术家、专辑任一命中即可。
+/// 关键字匹配：标题、艺术家、专辑任一命中即可；多个空格分隔的关键字
+/// 需要全部命中（例如“晴天 周杰伦”可以同时匹配标题和作者）。
 pub fn matches_keyword(entry: &MusicIndexEntry, keyword: &str) -> bool {
-    if keyword.trim().is_empty() {
+    let keyword = keyword.trim().to_lowercase();
+    if keyword.is_empty() {
         return true;
     }
-    let keyword = keyword.trim().to_lowercase();
-    entry.title.to_lowercase().contains(&keyword)
-        || entry.artist.to_lowercase().contains(&keyword)
-        || entry.album.to_lowercase().contains(&keyword)
+    let haystack = format!(
+        "{} {} {} {}",
+        entry.title.to_lowercase(),
+        entry.artist.to_lowercase(),
+        entry.album.to_lowercase(),
+        entry.path.to_lowercase()
+    );
+    keyword
+        .split_whitespace()
+        .all(|part| haystack.contains(part))
 }
 
 /// 排序。官方用 `字段,方向` 的形式，例如 `createdAt,desc`。
@@ -316,6 +356,26 @@ mod tests {
         assert_eq!(value["artists"][0]["name"], "周杰伦");
         assert_eq!(value["album"]["name"], "叶惠美");
         assert_eq!(value["audioSpec"]["extension"], "flac");
+        assert_eq!(value["audioSpec"]["bitrate"], 0);
+    }
+
+    #[test]
+    fn audio_spec_reports_average_bitrate_in_kbps() {
+        let item = MusicIndexEntry::new(
+            "song-key",
+            Quality::Standard,
+            "local",
+            "",
+            "夜空中最亮的星",
+            "小朱",
+            "夜空中最亮的星",
+            "/music/night-star.mp3",
+            3_758_679,
+            "mp3",
+            266,
+            "scan",
+        );
+        assert_eq!(audio_spec(&item)["bitrate"], 113);
     }
 
     #[test]
@@ -323,6 +383,7 @@ mod tests {
         let item = entry("/music/a.flac", "Sunny", "Jay", "Album");
         assert!(matches_keyword(&item, "sunny"));
         assert!(matches_keyword(&item, "jay"));
+        assert!(matches_keyword(&item, "sunny jay"));
         assert!(!matches_keyword(&item, "rainy"));
     }
 }

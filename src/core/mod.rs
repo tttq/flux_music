@@ -14,8 +14,8 @@ pub use account::{AccountProfile, MusicAccount, QrLoginSession, QrLoginState, Vi
 pub use download_task::{DownloadStatus, DownloadTask, TaskStats};
 pub use platform::MusicPlatform;
 pub use playlist::{
-    parse_playlist_ref, parse_playlist_refs, qq_chart_order, Playlist, PlaylistOrigin, PlaylistRef,
-    PlaylistSummary, SavedPlaylist, QQ_DEFAULT_CHARTS,
+    is_qq_toplist, parse_playlist_ref, parse_playlist_refs, qq_chart_order, ChartMeta, Playlist,
+    PlaylistOrigin, PlaylistRef, PlaylistSummary, SavedPlaylist, QQ_DEFAULT_CHARTS, QQ_TOPLIST_IDS,
 };
 pub use playlist_import::{merge_csv_track, parse_netease_csv, CsvTrack};
 pub use quality::Quality;

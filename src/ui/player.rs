@@ -13,7 +13,7 @@ use topcoat::{
     Result,
 };
 
-use crate::playback::file_stream::stream_audio_file;
+use crate::playback::file_stream::{stream_audio_file, stream_audio_file_cached};
 use crate::{app::AppState, core::Quality, core::Track, error::AppError};
 
 path_param!(session_id);
@@ -33,6 +33,10 @@ pub struct PlaybackRequest {
     /// lets the player play anything without first saving a playlist.
     #[serde(default)]
     pub track: Option<Track>,
+    /// Music-library GUID for exact local playback. Search results carry this
+    /// so duplicate titles/artists cannot resolve to the wrong file.
+    #[serde(default)]
+    pub local_guid: Option<String>,
     #[serde(default)]
     pub quality: Option<String>,
 }
@@ -108,7 +112,12 @@ pub async fn resolve(
             .as_deref()
             .and_then(|value| Quality::from_str(value.trim()).ok())
             .unwrap_or(Quality::Lossless);
-        let local_path = state.engine.local_path(&track);
+        let local_path = match input.local_guid.as_deref() {
+            Some(guid) => crate::fn_music_api::library::Library::load(&state)
+                .find(guid)
+                .map(|entry| std::path::PathBuf::from(&entry.path)),
+            None => state.engine.local_path(&track),
+        };
         state
             .playback
             .create(&state.providers, track, quality, local_path)
@@ -201,5 +210,15 @@ pub async fn local_stream(cx: &Cx) -> Result<Response> {
         .and_then(|value| value.to_str())
         .unwrap_or("mp3")
         .to_ascii_lowercase();
-    stream_audio_file(cx, &path, &ext, "private, no-cache", "本地音频").await
+    stream_audio_file_cached(
+        cx,
+        &path,
+        &ext,
+        "private, no-cache",
+        "本地音频",
+        Some(state.local_cache.as_ref()),
+        true,
+        true,
+    )
+    .await
 }

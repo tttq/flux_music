@@ -10,8 +10,8 @@ use async_trait::async_trait;
 
 use crate::{
     core::{
-        AccountProfile, LyricInfo, MusicPlatform, Playlist, PlaylistSummary, Quality, StreamInfo,
-        Track,
+        AccountProfile, ChartMeta, LyricInfo, MusicPlatform, Playlist, PlaylistSummary, Quality,
+        StreamInfo, Track,
     },
     error::{AppError, Result},
 };
@@ -76,6 +76,12 @@ pub trait MusicProvider: Send + Sync {
             "{} 不支持每日推荐",
             self.name()
         )))
+    }
+
+    /// Official chart catalog with the current published issue per chart.
+    /// Providers without chart support return an empty list.
+    async fn chart_catalog(&self, _cookie: Option<&str>) -> Result<Vec<ChartMeta>> {
+        Ok(Vec::new())
     }
 }
 

@@ -75,6 +75,7 @@ pub async fn tasks_api(cx: &Cx) -> Result<Json<serde_json::Value>> {
             batch_id: query.batch.clone(),
             limit: query.limit.unwrap_or(200).clamp(1, 1000),
             offset: 0,
+            ..Default::default()
         })
         .await?;
     Ok(Json(json!({ "count": tasks.len(), "tasks": tasks })))

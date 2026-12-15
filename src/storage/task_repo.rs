@@ -17,6 +17,8 @@ pub struct TaskQuery {
     /// all | active | pending | downloading | completed | failed | skipped | cancelled
     pub status: Option<String>,
     pub batch_id: Option<String>,
+    /// Exact playlist label, used by chart sync to find its own tasks.
+    pub playlist_name: Option<String>,
     pub limit: u32,
     pub offset: u32,
 }
@@ -38,6 +40,10 @@ pub struct TaskBatch {
     pub total: u64,
     pub completed: u64,
     pub failed: u64,
+    pub active: u64,
+    pub paused: u64,
+    pub skipped: u64,
+    pub cancelled: u64,
     pub created_at: Option<DateTime<Local>>,
 }
 
@@ -164,6 +170,7 @@ impl TaskRepo {
     pub async fn list(&self, query: &TaskQuery) -> Result<Vec<DownloadTask>> {
         let status = query.status.as_deref().unwrap_or("all");
         let batch_id = query.batch_id.as_deref().unwrap_or("");
+        let playlist_name = query.playlist_name.as_deref().unwrap_or("");
         let limit = if query.limit == 0 {
             200
         } else {
@@ -177,6 +184,7 @@ impl TaskRepo {
                    OR status = ?1
                    OR (?1 = 'active' AND status IN ('pending','resolving','downloading','writing_tag','paused')))
               AND (?2 = '' OR batch_id = ?2)
+              AND (?5 = '' OR playlist_name = ?5)
             ORDER BY created_at DESC, rowid DESC
             LIMIT ?3 OFFSET ?4
             "#,
@@ -185,6 +193,7 @@ impl TaskRepo {
         .bind(batch_id)
         .bind(limit)
         .bind(offset)
+        .bind(playlist_name)
         .fetch_all(&self.db.pool)
         .await?;
         rows.into_iter().map(map_task).collect()
@@ -224,6 +233,10 @@ impl TaskRepo {
                    COUNT(*) AS total,
                    SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed,
                    SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
+                   SUM(CASE WHEN status IN ('pending','resolving','downloading','writing_tag') THEN 1 ELSE 0 END) AS active,
+                   SUM(CASE WHEN status = 'paused' THEN 1 ELSE 0 END) AS paused,
+                   SUM(CASE WHEN status = 'skipped' THEN 1 ELSE 0 END) AS skipped,
+                   SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled,
                    MIN(created_at) AS created_at
             FROM download_tasks
             GROUP BY batch_id
@@ -243,6 +256,10 @@ impl TaskRepo {
                 total: row.try_get::<i64, _>("total")? as u64,
                 completed: row.try_get::<i64, _>("completed")? as u64,
                 failed: row.try_get::<i64, _>("failed")? as u64,
+                active: row.try_get::<i64, _>("active")? as u64,
+                paused: row.try_get::<i64, _>("paused")? as u64,
+                skipped: row.try_get::<i64, _>("skipped")? as u64,
+                cancelled: row.try_get::<i64, _>("cancelled")? as u64,
                 created_at: parse_timestamp(created.as_deref()),
             });
         }
@@ -375,8 +392,10 @@ mod tests {
 
         let batches = repo.batches(10).await.unwrap();
         assert_eq!(batches.len(), 1);
-        assert_eq!(batches[0].total, 2);
         assert_eq!(batches[0].completed, 1);
+        assert_eq!(batches[0].active, 1);
+        assert_eq!(batches[0].paused, 0);
+        assert_eq!(batches[0].total, 2);
     }
 
     #[tokio::test]

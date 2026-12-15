@@ -10,12 +10,15 @@
 //! `handlers::music_prefix` 内部改写过来，因此客户端里填
 //! `http://<NAS>:3080` 或 `http://<NAS>:3080/music` 都能连上。
 
+pub mod cover;
 pub mod handlers;
 pub mod library;
+pub mod metadata;
 pub mod nas_oauth;
 pub mod playlists;
 pub mod protocol;
 pub mod session;
+pub mod transcode;
 
 use topcoat::router::RouterBuilder;
 

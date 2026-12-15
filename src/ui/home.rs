@@ -85,15 +85,15 @@ pub async fn dashboard(cx: &Cx) -> Result<Html<String>> {
 
     let body = format!(
         r#"<div class="page-head">
-  <div><span class="eyebrow"><span class="eyebrow-dot"></span>音乐库工作台</span><h1>快速下载</h1><p>粘贴网易云 / QQ 音乐歌单链接，批量下载到本地音乐库。</p></div>
+  <div><span class="eyebrow"><span class="eyebrow-dot"></span>音乐库工作台</span><h1>快速下载</h1></div>
   <div class="actions"><a class="btn" href="/tasks">查看任务</a><a class="btn primary" href="/schedule">新建定时任务</a></div>
 </div>
 
 <div class="grid cols-4">
-  <div class="card stat-card"><div class="stat-label"><span>任务总数</span><span>全部</span></div><div class="stat-value">{total}</div><div class="stat-foot">历史入队任务</div></div>
-  <div class="card stat-card"><div class="stat-label"><span>已完成</span><span>{pct:.0}%</span></div><div class="stat-value">{completed}</div><div class="stat-foot">今日完成 {today} 首</div></div>
-  <div class="card stat-card"><div class="stat-label"><span>进行中</span><span>实时</span></div><div class="stat-value">{active}</div><div class="stat-foot">并发上限 {concurrency}</div></div>
-  <div class="card stat-card"><div class="stat-label"><span>失败</span><span>需处理</span></div><div class="stat-value">{failed}</div><div class="stat-foot">可在任务页重试</div></div>
+  <div class="card stat-card"><div class="stat-label"><span>任务总数</span><span>全部</span></div><div class="stat-value">{total}</div></div>
+  <div class="card stat-card"><div class="stat-label"><span>已完成</span><span>{pct:.0}%</span></div><div class="stat-value">{completed}</div></div>
+  <div class="card stat-card"><div class="stat-label"><span>进行中</span><span>实时</span></div><div class="stat-value">{active}</div></div>
+  <div class="card stat-card"><div class="stat-label"><span>失败</span><span>需处理</span></div><div class="stat-value">{failed}</div></div>
 </div>
 
 <div class="card section quick-card">
@@ -116,7 +116,7 @@ pub async fn dashboard(cx: &Cx) -> Result<Html<String>> {
       <span id="download-loading" class="htmx-indicator muted small">正在创建任务…</span>
     </div>
   </form>
-  <div id="preview" style="margin-top:18px"><div class="muted small">解析后会在这里显示歌单封面、曲目和预计可用音质。</div></div>
+  <div id="preview" style="margin-top:18px"></div>
   <div id="result" style="margin-top:10px"></div>
 </div>
 
@@ -142,7 +142,6 @@ pub async fn dashboard(cx: &Cx) -> Result<Html<String>> {
 </div>"#,
         total = stats.total,
         completed = stats.completed,
-        today = today,
         active = stats.downloading + stats.pending + stats.paused,
         failed = stats.failed,
         pct = if stats.total == 0 {
@@ -220,14 +219,6 @@ fn playlist_card(playlist: &crate::core::Playlist) -> String {
             )
         })
         .collect::<String>();
-    let more = if playlist.tracks.len() > 8 {
-        format!(
-            r#"<div class="muted small" style="padding:8px 10px">仅展示前 8 首，共 {} 首</div>"#,
-            playlist.tracks.len()
-        )
-    } else {
-        String::new()
-    };
     let duration = format!("{}:{:02}", total_secs / 60, total_secs % 60);
     format!(
         r#"<div class="card" style="box-shadow:none;margin-top:12px">
@@ -243,7 +234,6 @@ fn playlist_card(playlist: &crate::core::Playlist) -> String {
     </div>
   </div>
   <table style="margin-top:12px"><thead><tr><th>#</th><th>歌曲</th><th>艺术家</th><th>专辑</th></tr></thead><tbody>{tracks}</tbody></table>
-  {more}
 </div>"#,
         cover = cover,
         name = render::esc(&playlist.name),

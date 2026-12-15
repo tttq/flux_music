@@ -81,6 +81,19 @@ user_agents = [
 ]
 max_redirects = 8
 
+[playback_cache]
+# 音乐库文件的本地分块播放缓存（适合飞牛远程挂载网盘上的音乐）。
+enabled = true
+# 缓存目录；留空使用数据目录下的 library-cache
+dir = ""
+# 缓存总上限（MB），0 表示不限制
+max_size_mb = 2048
+# 每个分块大小（KB）
+chunk_size_kb = 1024
+# 播放一个分块后预读多少个分块
+read_ahead_chunks = 4
+# 是否也缓存 NAS 本地磁盘上的音乐
+cache_local_files = false
 
 [update]
 # 版本以 GitHub Release 的 tag 为准。后台检查到更高版本时，页面会提示下载更新。
@@ -116,6 +129,10 @@ nas_accountsrv_socket = "/var/run/trim.accountsrv.sock"
 nas_base_url = ""
 nas_redirect_uri = ""
 server_name = "Flux Music"
+# 手机端访问本服务使用的地址（FN Connect / DDNS / 反向代理）。
+# 留空时客户端直接使用它填入的服务器地址；FN Connect 示例：
+# https://<FN ID>.5ddd.com/flux-music
+public_url = ""
 # 是否强制校验官方客户端的 authx 签名。官方服务端默认不强制，这里默认也不校验。
 verify_signature = false
 

@@ -239,6 +239,202 @@ impl FnMusicRepo {
             .await?;
         Ok(result.rows_affected())
     }
+
+    // ── 兼容层用户（配置文件里的管理员不写入本表） ──
+
+    pub async fn list_users(&self) -> Result<Vec<FnUser>> {
+        let rows = sqlx::query("SELECT * FROM fn_music_users ORDER BY name")
+            .fetch_all(&self.db.pool)
+            .await?;
+        rows.into_iter().map(|row| map_user(&row)).collect()
+    }
+
+    pub async fn user_by_name(&self, name: &str) -> Result<Option<FnUser>> {
+        let row = sqlx::query("SELECT * FROM fn_music_users WHERE name = ?1 COLLATE NOCASE")
+            .bind(name.trim())
+            .fetch_optional(&self.db.pool)
+            .await?;
+        row.as_ref().map(map_user).transpose()
+    }
+
+    pub async fn user_by_guid(&self, guid: &str) -> Result<Option<FnUser>> {
+        let row = sqlx::query("SELECT * FROM fn_music_users WHERE guid = ?1")
+            .bind(guid)
+            .fetch_optional(&self.db.pool)
+            .await?;
+        row.as_ref().map(map_user).transpose()
+    }
+
+    pub async fn user_by_nas(
+        &self,
+        nas_user_id: &str,
+        nas_username: &str,
+    ) -> Result<Option<FnUser>> {
+        let row = sqlx::query(
+            r#"SELECT * FROM fn_music_users
+               WHERE (trim_nas_user_id IS NOT NULL AND trim_nas_user_id = ?1)
+                  OR (trim_nas_username IS NOT NULL AND trim_nas_username = ?2 COLLATE NOCASE)
+               LIMIT 1"#,
+        )
+        .bind(nas_user_id.trim())
+        .bind(nas_username.trim())
+        .fetch_optional(&self.db.pool)
+        .await?;
+        row.as_ref().map(map_user).transpose()
+    }
+
+    pub async fn upsert_user(&self, user: &FnUser) -> Result<FnUser> {
+        sqlx::query(
+            r#"
+            INSERT INTO fn_music_users
+                (guid, name, password, role, trim_nas_user_id, trim_nas_username,
+                 created_at, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            ON CONFLICT(guid) DO UPDATE SET
+                name = excluded.name,
+                password = excluded.password,
+                role = excluded.role,
+                trim_nas_user_id = excluded.trim_nas_user_id,
+                trim_nas_username = excluded.trim_nas_username,
+                updated_at = excluded.updated_at
+            "#,
+        )
+        .bind(&user.guid)
+        .bind(&user.name)
+        .bind(&user.password)
+        .bind(&user.role)
+        .bind(user.trim_nas_user_id.as_deref())
+        .bind(user.trim_nas_username.as_deref())
+        .bind(&user.created_at)
+        .bind(&user.updated_at)
+        .execute(&self.db.pool)
+        .await?;
+        self.user_by_guid(&user.guid)
+            .await?
+            .ok_or_else(|| crate::error::AppError::internal("保存用户后无法读取"))
+    }
+
+    /// 修改已有用户。GUID 保持不变，这样旧的 music-token 会话和收藏不会
+    /// 因为改名而全部失效；密码为空表示保留原密码。
+    pub async fn update_user(
+        &self,
+        guid: &str,
+        name: &str,
+        password: Option<&str>,
+        role: &str,
+        trim_nas_username: Option<&str>,
+    ) -> Result<FnUser> {
+        let updated_at = now_string();
+        let password = password.unwrap_or("");
+        sqlx::query(
+            r#"
+            UPDATE fn_music_users SET
+                name = ?2,
+                password = CASE WHEN ?3 = '' THEN password ELSE ?3 END,
+                role = ?4,
+                trim_nas_username = ?5,
+                updated_at = ?6
+            WHERE guid = ?1
+            "#,
+        )
+        .bind(guid)
+        .bind(name.trim())
+        .bind(password)
+        .bind(if role.eq_ignore_ascii_case("admin") {
+            "admin"
+        } else {
+            "member"
+        })
+        .bind(trim_nas_username)
+        .bind(updated_at)
+        .execute(&self.db.pool)
+        .await?;
+        self.user_by_guid(guid)
+            .await?
+            .ok_or_else(|| crate::error::AppError::NotFound("用户不存在".to_string()))
+    }
+
+    pub async fn delete_user(&self, guid: &str) -> Result<bool> {
+        let result = sqlx::query("DELETE FROM fn_music_users WHERE guid = ?1")
+            .bind(guid)
+            .execute(&self.db.pool)
+            .await?;
+        if result.rows_affected() > 0 {
+            self.delete_user_sessions(guid).await?;
+            sqlx::query("DELETE FROM fn_music_favorites WHERE user_guid = ?1")
+                .bind(guid)
+                .execute(&self.db.pool)
+                .await?;
+            sqlx::query("DELETE FROM fn_music_play_history WHERE user_guid = ?1")
+                .bind(guid)
+                .execute(&self.db.pool)
+                .await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub async fn delete_user_sessions(&self, guid: &str) -> Result<u64> {
+        let result = sqlx::query("DELETE FROM fn_music_sessions WHERE user_guid = ?1")
+            .bind(guid)
+            .execute(&self.db.pool)
+            .await?;
+        Ok(result.rows_affected())
+    }
+}
+
+/// 兼容层新增的普通用户。管理员仍由配置文件负责，不进入本表。
+#[derive(Debug, Clone)]
+pub struct FnUser {
+    pub guid: String,
+    pub name: String,
+    pub password: String,
+    pub role: String,
+    pub trim_nas_user_id: Option<String>,
+    pub trim_nas_username: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl FnUser {
+    pub fn new(name: &str, password: &str, role: &str) -> Self {
+        let now = now_string();
+        Self {
+            guid: crate::fn_music_api::session::local_user_guid(name),
+            name: name.trim().to_string(),
+            password: password.to_string(),
+            role: if role.eq_ignore_ascii_case("admin") {
+                "admin".to_string()
+            } else {
+                "member".to_string()
+            },
+            trim_nas_user_id: None,
+            trim_nas_username: None,
+            created_at: now.clone(),
+            updated_at: now,
+        }
+    }
+}
+
+fn map_user(row: &sqlx::sqlite::SqliteRow) -> Result<FnUser> {
+    Ok(FnUser {
+        guid: row.try_get::<String, _>("guid").unwrap_or_default(),
+        name: row.try_get::<String, _>("name").unwrap_or_default(),
+        password: row.try_get::<String, _>("password").unwrap_or_default(),
+        role: row
+            .try_get::<String, _>("role")
+            .unwrap_or_else(|_| "member".to_string()),
+        trim_nas_user_id: row
+            .try_get::<Option<String>, _>("trim_nas_user_id")
+            .ok()
+            .flatten(),
+        trim_nas_username: row
+            .try_get::<Option<String>, _>("trim_nas_username")
+            .ok()
+            .flatten(),
+        created_at: row.try_get::<String, _>("created_at").unwrap_or_default(),
+        updated_at: row.try_get::<String, _>("updated_at").unwrap_or_default(),
+    })
 }
 
 fn map_session(row: &sqlx::sqlite::SqliteRow) -> Result<FnSession> {
@@ -301,6 +497,48 @@ pub fn epoch_millis(value: &str) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn users_round_trip_and_delete() {
+        let db = Database::connect_memory().await.unwrap();
+        let repo = FnMusicRepo::new(db);
+        let mut user = FnUser::new("alice", "alice-pass-123", "member");
+        user.trim_nas_username = Some("alice-nas".to_string());
+        let saved = repo.upsert_user(&user).await.unwrap();
+        assert_eq!(saved.name, "alice");
+        assert_eq!(repo.list_users().await.unwrap().len(), 1);
+        assert_eq!(
+            repo.user_by_name("ALICE").await.unwrap().map(|u| u.guid),
+            Some(saved.guid.clone())
+        );
+        assert!(repo
+            .user_by_nas("missing-id", "alice-nas")
+            .await
+            .unwrap()
+            .is_some());
+        let renamed = repo
+            .update_user(
+                &saved.guid,
+                "alice2",
+                Some("new-pass-123"),
+                "admin",
+                Some("alice2-nas"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(renamed.guid, saved.guid, "改名不能改变会话绑定的 GUID");
+        assert_eq!(renamed.name, "alice2");
+        assert_eq!(renamed.role, "admin");
+        assert_eq!(renamed.password, "new-pass-123");
+        assert!(repo
+            .update_user(&saved.guid, "alice2", None, "member", None)
+            .await
+            .unwrap()
+            .password
+            .eq("new-pass-123"));
+        assert!(repo.delete_user(&saved.guid).await.unwrap());
+        assert!(repo.list_users().await.unwrap().is_empty());
+    }
 
     #[tokio::test]
     async fn sessions_round_trip_and_expire() {

@@ -15,7 +15,10 @@ use topcoat::{
 
 use crate::{
     app::AppState,
-    core::{qq_chart_order, MusicAccount, MusicPlatform, PlaylistOrigin, Quality, SavedPlaylist},
+    core::{
+        is_qq_toplist, qq_chart_order, ChartMeta, MusicAccount, MusicPlatform, PlaylistOrigin,
+        Quality, SavedPlaylist,
+    },
     download_engine::task_scheduler::EnqueueOptions,
     ui::{home::today_completed, render},
 };
@@ -69,8 +72,8 @@ fn playlist_card(playlist: &SavedPlaylist, actions: &str) -> String {
     };
     let origin = if playlist.origin == PlaylistOrigin::Account {
         collected
-    } else if qq_chart_order(playlist.platform, &playlist.remote_id).is_some() {
-        r#"<span class="badge ok">默认榜单</span>"#
+    } else if playlist.platform == MusicPlatform::QQMusic && is_qq_toplist(&playlist.remote_id) {
+        r#"<span class="badge ok">官方榜单</span>"#
     } else {
         r#"<span class="badge ok">本地</span>"#
     };
@@ -145,6 +148,41 @@ fn sort_local(playlists: &mut [SavedPlaylist]) {
             std::cmp::Reverse(playlist.updated_at),
         )
     });
+}
+
+/// Lists every official QQ chart with its current issue and whether it is
+/// already subscribed. Adding one is enough: the sync worker then keeps it
+/// fresh and downloads the whole chart.
+fn chart_panel(catalog: &[ChartMeta], added: &std::collections::HashSet<String>) -> String {
+    if catalog.is_empty() {
+        return r#"<div class="playlist-empty-inline">尚未获取 QQ 音乐官方榜单目录，服务启动后约 20 秒会自动拉取，稍后回到本页即可。</div>"#.to_string();
+    }
+    let mut rows = String::new();
+    for meta in catalog {
+        let period = meta.period_label();
+        let update = meta.update_time.clone();
+        let action = if added.contains(&meta.id) {
+            r#"<span class="badge ok">已添加</span>"#.to_string()
+        } else {
+            format!(
+                r#"<form method="post" action="/playlists/charts/add" class="inline-form"><input type="hidden" name="remote_id" value="{id}"><button class="btn small">添加</button></form>"#,
+                id = render::attr(&meta.id)
+            )
+        };
+        rows.push_str(&format!(
+            r#"<tr><td><strong>{title}</strong></td><td class="muted small">{group}</td><td class="small mono">{period}</td><td class="muted small">{update} · {freq}</td><td class="small">{total} 首</td><td>{action}</td></tr>"#,
+            title = render::esc(&meta.title),
+            group = render::esc(&meta.group),
+            period = render::esc(&period),
+            update = render::esc(&update),
+            freq = render::esc(&meta.frequency_label()),
+            total = meta.total,
+            action = action,
+        ));
+    }
+    format!(
+        r#"<div class="table-scroll"><table><thead><tr><th>榜单</th><th>分组</th><th>当前期</th><th>更新</th><th>规模</th><th>操作</th></tr></thead><tbody>{rows}</tbody></table></div>"#
+    )
 }
 
 fn account_section(
@@ -244,6 +282,17 @@ pub async fn page(cx: &Cx) -> Result<Html<String>> {
         .await
         .unwrap_or_default();
     sort_local(&mut local_playlists);
+    let chart_added: std::collections::HashSet<String> = local_playlists
+        .iter()
+        .filter(|playlist| {
+            playlist.platform == MusicPlatform::QQMusic && is_qq_toplist(&playlist.remote_id)
+        })
+        .map(|playlist| playlist.remote_id.clone())
+        .collect();
+    let chart_catalog = state.chart_sync.cached_catalog();
+    let chart_html = chart_panel(&chart_catalog, &chart_added);
+    let chart_added_count = chart_added.len();
+    let chart_total = chart_catalog.len();
 
     let tab_link = |key: &str, label: &str, count: u64| {
         format!(
@@ -270,6 +319,10 @@ pub async fn page(cx: &Cx) -> Result<Html<String>> {
   <div class="section-title"><div><h2>本地歌单</h2><p class="sub" style="margin:4px 0 0">默认榜单与手动导入的歌单都在这里，优先展示且不依赖账号登录。</p></div><span class="muted small">{local_count} 个</span></div>
   {local}
 </div>
+<div class="card section">
+  <div class="section-title"><div><h2>QQ 音乐官方榜单</h2><p class="sub" style="margin:4px 0 0">官方换榜（日榜每日、周榜每周）后自动重新抓取并下载整张榜单；失败的歌曲会按 5 分钟到 6 小时退避重试，直到全部下载完成。</p></div><span class="muted small">已添加 {chart_added_count} / {chart_total}</span></div>
+  {chart_html}
+</div>
 <div class="grid cols-3 section">
   <div class="card">
     <h2>导入分享歌单</h2>
@@ -294,20 +347,12 @@ pub async fn page(cx: &Cx) -> Result<Html<String>> {
       <div class="actions" style="margin-top:14px"><button class="btn primary">导入 CSV</button></div>
     </form>
   </div>
-  <div class="card">
-    <h2>导入规则</h2>
-    <dl class="kv">
-      <dt>默认榜单</dt><dd>QQ 音乐热歌、新歌、飙升、流行指数榜，无需登录，打开后自动同步</dd>
-      <dt>支持链接</dt><dd>网易云歌单、QQ 音乐歌单、taoge 分享链接、<span class="mono">platform:id</span></dd>
-      <dt>CSV 列名</dt><dd>歌名 / 歌曲名称、歌手 / artist、歌曲ID / song_id，专辑和时长可选</dd>
-      <dt>详情补全</dt><dd>优先使用网易云详情；接口失败时保留 CSV 中的歌名、歌手、专辑与时长，音质从 128k 起</dd>
-      <dt>重复导入</dt><dd>同一分享链接会更新歌曲与封面；CSV 每次生成一个新歌单</dd>
-      <dt>账号歌单</dt><dd>只保存列表快照，打开详情时再读取完整歌曲</dd>
-    </dl>
-  </div>
 </div>"#,
         local_count = local_count,
         local = grid(&local_playlists, false),
+        chart_added_count = chart_added_count,
+        chart_total = chart_total,
+        chart_html = chart_html,
     );
 
     let panel = if tab == "local" {
@@ -317,7 +362,7 @@ pub async fn page(cx: &Cx) -> Result<Html<String>> {
     };
     let body = format!(
         r#"<div class="page-head">
-  <div><span class="eyebrow"><span class="eyebrow-dot"></span>媒体库</span><h1>歌单管理</h1><p>集中管理账号收藏歌单与别人分享的歌单，卡片的封面、作者和曲目数一眼可见。</p></div>
+  <div><span class="eyebrow"><span class="eyebrow-dot"></span>媒体库</span><h1>歌单管理</h1></div>
   <div class="page-actions">
     <a class="btn" href="/">粘贴链接快速下载</a>
   </div>
@@ -531,6 +576,54 @@ pub async fn import_csv(cx: &Cx, Form(form): Form<CsvImportForm>) -> Result<SeeO
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ChartAddForm {
+    #[serde(default)]
+    pub remote_id: String,
+}
+
+/// Adds one official QQ chart and kicks the sync worker immediately so the
+/// whole chart is enqueued without waiting for the next poll.
+#[route(POST "/playlists/charts/add")]
+pub async fn add_chart(cx: &Cx, Form(form): Form<ChartAddForm>) -> Result<SeeOther> {
+    let state = app(cx);
+    let remote_id = form.remote_id.trim();
+    let Some(meta) = state
+        .chart_sync
+        .cached_catalog()
+        .into_iter()
+        .find(|meta| meta.id == remote_id)
+    else {
+        return Ok(see_other(format!(
+            "/playlists?tab=local&err={}",
+            crate::providers::encode_query("榜单目录尚未加载，请稍后再试")
+        )));
+    };
+    let name = format!("QQ 音乐{}", meta.title);
+    match state.playlists.ensure_chart(&meta.id, &name).await {
+        Ok(playlist) => {
+            state.playlist_files.notify_change();
+            let sync = state.chart_sync.clone();
+            tokio::spawn(async move {
+                if let Err(error) = sync.tick().await {
+                    tracing::warn!(%error, "添加榜单后立即同步失败");
+                }
+            });
+            Ok(see_other(format!(
+                "/playlists?tab=local&msg={}",
+                crate::providers::encode_query(&format!(
+                    "已添加《{}》，正在同步并自动下载整张榜单",
+                    playlist.name
+                ))
+            )))
+        }
+        Err(error) => Ok(see_other(format!(
+            "/playlists?tab=local&err={}",
+            crate::providers::encode_query(&error.user_message())
+        ))),
+    }
+}
+
 #[query_params(error = bad_request)]
 #[derive(Debug, Default)]
 pub struct DetailQuery {
@@ -654,13 +747,16 @@ pub async fn detail(cx: &Cx) -> Result<Html<String>> {
         )
     };
 
-    let delete_html = if playlist.origin == PlaylistOrigin::Imported {
+    let manage_html = if playlist.origin == PlaylistOrigin::Imported {
         format!(
             r#"<form method="post" action="/playlists/{}/delete" class="inline-form" onsubmit="return confirm('删除这个本地歌单及其歌曲快照？已下载文件不会删除。')"><button class="btn danger">删除本地歌单</button></form>"#,
             playlist.id
         )
     } else {
-        String::new()
+        format!(
+            r#"<form method="post" action="/playlists/{}/import-local" class="inline-form"><button class="btn">导入到本地歌单</button></form>"#,
+            render::attr(&playlist.id)
+        )
     };
     let origin_badge = if playlist.origin == PlaylistOrigin::Account {
         r#"<span class="badge ok">账号歌单</span>"#.to_string()
@@ -707,7 +803,7 @@ pub async fn detail(cx: &Cx) -> Result<Html<String>> {
       </form>
       <a class="btn" href="/playlists/{id}/export-m3u8" title="立即刷新本地已有歌曲的歌单文件，供飞牛音乐/Navidrome/Jellyfin 读取">刷新歌单文件</a>
       {fn_music_button}
-      {delete_html}
+      {manage_html}
     </div>
   </div>
 </div>
@@ -754,7 +850,7 @@ pub async fn detail(cx: &Cx) -> Result<Html<String>> {
         quality_options = render::quality_options(state.config.snapshot().download.default_quality),
         play_all = play_all,
         id = playlist.id,
-        delete_html = delete_html,
+        manage_html = manage_html,
         fn_music_button = fn_music_button,
         tracks = tracks,
     );
@@ -1056,7 +1152,7 @@ pub async fn import_local(cx: &Cx) -> Result<SeeOther> {
             Ok(see_other(format!(
                 "/playlists/{}?msg={}",
                 playlist.id,
-                crate::providers::encode_query("已复制为本地歌单，可独立下载与编辑")
+                crate::providers::encode_query("已导入为本地歌单，可直接下载")
             )))
         }
         Err(error) => Ok(see_other(format!(

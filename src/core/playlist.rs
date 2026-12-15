@@ -32,6 +32,14 @@ pub const QQ_DEFAULT_CHARTS: &[(&str, &str, &str)] = &[
     ("4", "QQ 音乐流行指数榜", "流行指数"),
 ];
 
+/// All QQ Music toplist ids that are served by the chart endpoint instead of
+/// the ordinary playlist endpoint. Keeping the full set here lets a chart the
+/// user adds later (说唱榜、国风热歌榜 等) be opened like any other playlist.
+pub const QQ_TOPLIST_IDS: &[&str] = &[
+    "4", "5", "16", "17", "26", "27", "28", "29", "36", "57", "58", "59", "60", "61", "62", "63",
+    "64", "65", "67", "72", "73", "105", "107", "108", "126", "127", "129", "130", "201",
+];
+
 pub fn qq_chart_order(platform: MusicPlatform, remote_id: &str) -> Option<usize> {
     if platform != MusicPlatform::QQMusic {
         return None;
@@ -39,6 +47,77 @@ pub fn qq_chart_order(platform: MusicPlatform, remote_id: &str) -> Option<usize>
     QQ_DEFAULT_CHARTS
         .iter()
         .position(|(id, _, _)| *id == remote_id)
+}
+
+/// Whether a QQ Music id is one of the official toplists. Used to route
+/// `playlist_detail` to the chart endpoint.
+pub fn is_qq_toplist(id: &str) -> bool {
+    QQ_TOPLIST_IDS.contains(&id.trim())
+}
+
+/// Official chart metadata returned by `musicToplist.ToplistInfoServer/GetAll`.
+///
+/// `period` is the published issue (`2026-12-15` for daily charts,
+/// `2026_50` for weekly ones) and is the authoritative signal for "the chart
+/// has been refreshed"; `update_time` is the day it was published.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChartMeta {
+    pub id: String,
+    pub title: String,
+    pub group: String,
+    /// 1 = 日榜，0 = 周榜。
+    pub update_type: u8,
+    pub period: String,
+    pub update_time: String,
+    /// Official wording such as `每日更新` / `每周四更新`.
+    pub update_tips: String,
+    /// Extra hint such as `_20首歌新上榜`.
+    pub subtitle: String,
+    pub total: u32,
+    pub cover_url: Option<String>,
+}
+
+impl ChartMeta {
+    /// A chart issue key that changes exactly when the official chart does.
+    pub fn issue_key(&self) -> String {
+        if self.period.trim().is_empty() {
+            self.update_time.clone()
+        } else {
+            self.period.clone()
+        }
+    }
+
+    pub fn is_daily(&self) -> bool {
+        self.update_type == 1
+    }
+
+    /// Human readable issue: `12-15` for daily charts, `2026 年第 50 周`
+    /// for weekly ones, falling back to the update date.
+    pub fn period_label(&self) -> String {
+        let period = self.period.trim();
+        if period.is_empty() {
+            return self.update_time.clone();
+        }
+        if let Some((year, week)) = period.split_once('_') {
+            return format!("{year} 年第 {week} 周");
+        }
+        if period.len() == 10 {
+            if let Some(short) = period.get(5..) {
+                return short.to_string();
+            }
+        }
+        period.to_string()
+    }
+
+    pub fn frequency_label(&self) -> String {
+        if !self.update_tips.trim().is_empty() {
+            self.update_tips.clone()
+        } else if self.is_daily() {
+            "每日更新".to_string()
+        } else {
+            "每周更新".to_string()
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -331,6 +410,36 @@ impl Playlist {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn chart(period: &str, update_time: &str) -> ChartMeta {
+        ChartMeta {
+            id: "26".into(),
+            title: "热歌榜".into(),
+            group: "巅峰榜".into(),
+            update_type: 1,
+            period: period.into(),
+            update_time: update_time.into(),
+            update_tips: "每日更新".into(),
+            subtitle: String::new(),
+            total: 300,
+            cover_url: None,
+        }
+    }
+
+    #[test]
+    fn chart_issue_labels_match_official_periods() {
+        let daily = chart("2026-12-15", "2026-12-15 12:00:00");
+        assert_eq!(daily.issue_key(), "2026-12-15");
+        assert_eq!(daily.period_label(), "12-15");
+
+        let weekly = chart("2026_50", "2026-12-11 12:00:00");
+        assert_eq!(weekly.issue_key(), "2026_50");
+        assert_eq!(weekly.period_label(), "2026 年第 50 周");
+
+        let legacy = chart("", "2026-12-15 12:00:00");
+        assert_eq!(legacy.issue_key(), "2026-12-15 12:00:00");
+        assert_eq!(legacy.period_label(), "2026-12-15 12:00:00");
+    }
 
     #[test]
     fn parses_netease_links() {

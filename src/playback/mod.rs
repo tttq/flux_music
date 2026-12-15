@@ -2,9 +2,11 @@
 
 pub mod cache;
 pub mod file_stream;
+pub mod local_cache;
 
 pub use cache::{CachedAudio, PlaybackCache};
-pub use file_stream::{parse_byte_range, stream_audio_file};
+pub use file_stream::{parse_byte_range, stream_audio_file, stream_audio_file_cached};
+pub use local_cache::{CacheStats, LocalFileCache};
 
 use std::{
     collections::HashMap,

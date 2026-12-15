@@ -9,8 +9,8 @@ use serde_json::{json, Value};
 
 use crate::{
     core::{
-        AccountProfile, LyricInfo, MusicPlatform, Playlist, PlaylistSummary, Quality, StreamInfo,
-        Track, VipLevel,
+        AccountProfile, ChartMeta, LyricInfo, MusicPlatform, Playlist, PlaylistSummary, Quality,
+        StreamInfo, Track, VipLevel,
     },
     error::{AppError, Result},
     providers::http::{default_headers, truncate, with_cookie, Headers, HttpTransport},
@@ -294,54 +294,202 @@ impl QqMusicProvider {
         Some(summary)
     }
 
-    /// QQ Music top lists use a dedicated endpoint. Their top IDs (26 hot,
-    /// 27 new, 62 rising, 4 popularity) are not ordinary playlist IDs.
+    /// QQ Music top lists use the `musicToplist` JSON API. Their top IDs
+    /// (26 hot, 27 new, 62 rising, 4 popularity, ...) are not ordinary
+    /// playlist IDs.
+    ///
+    /// The legacy `fcg_v8_toplist_cp` endpoint silently caps at 50 songs even
+    /// when `song_num=100` is requested, so 热歌榜 (300 songs) was only ever
+    /// half-downloaded. The new endpoint reports `totalNum` and pages properly.
     async fn chart_detail(&self, id: &str, cookie: Option<&str>) -> Result<Playlist> {
-        let name = match id {
-            "26" => "QQ 音乐热歌榜",
-            "27" => "QQ 音乐新歌榜",
-            "62" => "QQ 音乐飙升榜",
-            "4" => "QQ 音乐流行指数榜",
-            _ => "QQ 音乐排行榜",
-        };
-        let url = format!(
-            "https://c.y.qq.com/v8/fcg-bin/fcg_v8_toplist_cp.fcg?topid={}&song_begin=0&song_num=100&format=json&inCharset=utf8&outCharset=utf-8&platform=yqq.json",
-            crate::providers::encode_query(id)
-        );
-        let value = self.transport.get_json(&url, &self.headers(cookie)).await?;
-        let songs = value
-            .get("songlist")
-            .and_then(Value::as_array)
-            .or_else(|| {
-                value
-                    .get("data")
-                    .and_then(|data| data.get("songlist"))
-                    .and_then(Value::as_array)
-            })
-            .ok_or_else(|| {
-                AppError::provider(format!(
-                    "QQ 音乐排行榜未返回歌曲：{}",
-                    truncate(&value.to_string(), 150)
-                ))
-            })?;
-        let mut tracks = songs.iter().filter_map(Self::map_track).collect::<Vec<_>>();
-        for (index, track) in tracks.iter_mut().enumerate() {
-            track.track_no = (index + 1) as u32;
+        let headers = self.headers(cookie);
+        let mut tracks: Vec<Track> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut title = String::new();
+        let mut period = String::new();
+        let mut update_time = String::new();
+        let mut tips = String::new();
+        let mut cover: Option<String> = None;
+        let mut total = 0u32;
+        let mut offset = 0u32;
+        for _ in 0..20 {
+            let body = json!({
+                "comm": {"ct": 24, "cv": 0},
+                "detail": {
+                    "module": "musicToplist.ToplistInfoServer",
+                    "method": "GetDetail",
+                    "param": {
+                        "topId": id.parse::<u32>().unwrap_or(0),
+                        "offset": offset,
+                        "num": 100,
+                        "period": ""
+                    }
+                }
+            });
+            let value = self
+                .transport
+                .post_json("https://u.y.qq.com/cgi-bin/musicu.fcg", &body, &headers)
+                .await?;
+            let data = value
+                .get("detail")
+                .and_then(|item| item.get("data"))
+                .and_then(|item| item.get("data"))
+                .ok_or_else(|| {
+                    AppError::provider(format!(
+                        "QQ 音乐排行榜未返回数据：{}",
+                        truncate(&value.to_string(), 150)
+                    ))
+                })?;
+            if title.is_empty() {
+                title = data
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                period = data
+                    .get("period")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                update_time = data
+                    .get("updateTime")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                tips = data
+                    .get("updateTips")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                cover = data
+                    .get("headPicUrl")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                total = data.get("totalNum").and_then(Value::as_u64).unwrap_or(0) as u32;
+            }
+            let songs = data
+                .get("song")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if songs.is_empty() {
+                break;
+            }
+            let infos = value
+                .get("detail")
+                .and_then(|item| item.get("data"))
+                .and_then(|item| item.get("songInfoList"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let page_len = songs.len() as u32;
+            for (index, song) in songs.iter().enumerate() {
+                let track = infos
+                    .get(index)
+                    .and_then(Self::map_track)
+                    .or_else(|| Self::map_toplist_song(song));
+                let Some(mut track) = track else {
+                    continue;
+                };
+                if !seen.insert(track.id.clone()) {
+                    continue;
+                }
+                track.track_no = song
+                    .get("rank")
+                    .and_then(Value::as_u64)
+                    .map(|rank| rank as u32)
+                    .unwrap_or(tracks.len() as u32 + 1);
+                tracks.push(track);
+            }
+            offset += page_len;
+            if total > 0 && tracks.len() as u32 >= total {
+                break;
+            }
+            if page_len < 100 {
+                break;
+            }
         }
         if tracks.is_empty() {
             return Err(AppError::provider("QQ 音乐排行榜为空"));
         }
+        let title = if title.trim().is_empty() {
+            "排行榜".to_string()
+        } else {
+            title
+        };
+        let mut description = String::from("QQ 音乐官方榜单 · 无需登录 · ");
+        if !period.is_empty() {
+            description.push_str(&format!("{period} 期 · "));
+        }
+        if !update_time.is_empty() {
+            description.push_str(&format!("{update_time} 更新 · "));
+        }
+        if !tips.is_empty() {
+            description.push_str(&format!("{tips} · "));
+        }
+        description.push_str(&format!("共 {} 首", tracks.len()));
         let playlist = Playlist {
             id: id.to_string(),
             platform: MusicPlatform::QQMusic,
-            name: name.to_string(),
-            cover_url: tracks.first().and_then(|track| track.cover_url.clone()),
+            name: format!("QQ 音乐{title}"),
+            cover_url: cover.or_else(|| tracks.first().and_then(|track| track.cover_url.clone())),
             creator: "QQ 音乐".to_string(),
-            description: format!("QQ 音乐官方榜单 · 无需登录 · 共 {} 首", tracks.len()),
+            description,
             track_count: tracks.len() as u32,
             tracks,
         };
         Ok(playlist)
+    }
+
+    /// Minimal track built from the ranked `song` array when `songInfoList`
+    /// is missing (it is omitted on some pages).
+    fn map_toplist_song(item: &Value) -> Option<Track> {
+        let id = item
+            .get("songId")
+            .and_then(|value| {
+                value
+                    .as_i64()
+                    .map(|number| number.to_string())
+                    .or_else(|| value.as_str().map(ToString::to_string))
+            })
+            .filter(|value| !value.is_empty())?;
+        let title = item
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("未知歌曲")
+            .to_string();
+        let artist = item
+            .get("singerName")
+            .and_then(Value::as_str)
+            .unwrap_or("未知艺术家")
+            .to_string();
+        let mut track = Track::new(id, MusicPlatform::QQMusic, title, artist);
+        track.cover_url = item
+            .get("cover")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        track.qualities = vec![Quality::Standard, Quality::High, Quality::Lossless];
+        Some(track)
+    }
+
+    async fn fetch_chart_catalog(&self, cookie: Option<&str>) -> Result<Vec<ChartMeta>> {
+        let body = json!({
+            "comm": {"ct": 24, "cv": 0},
+            "topList": {
+                "module": "musicToplist.ToplistInfoServer",
+                "method": "GetAll",
+                "param": {}
+            }
+        });
+        let value = self
+            .transport
+            .post_json(
+                "https://u.y.qq.com/cgi-bin/musicu.fcg",
+                &body,
+                &self.headers(cookie),
+            )
+            .await?;
+        Ok(parse_chart_catalog(&value))
     }
 
     fn map_playlist(value: &Value) -> Result<Playlist> {
@@ -424,6 +572,10 @@ impl crate::providers::MusicProvider for QqMusicProvider {
 
     fn platform(&self) -> MusicPlatform {
         MusicPlatform::QQMusic
+    }
+
+    async fn chart_catalog(&self, cookie: Option<&str>) -> Result<Vec<ChartMeta>> {
+        self.fetch_chart_catalog(cookie).await
     }
 
     async fn search(
@@ -554,7 +706,7 @@ impl crate::providers::MusicProvider for QqMusicProvider {
     }
 
     async fn playlist_detail(&self, id: &str, cookie: Option<&str>) -> Result<Playlist> {
-        if matches!(id, "4" | "26" | "27" | "62") {
+        if crate::core::is_qq_toplist(id) {
             return self.chart_detail(id, cookie).await;
         }
         let url = format!(
@@ -705,6 +857,84 @@ impl crate::providers::MusicProvider for QqMusicProvider {
         lists.retain(|item| seen.insert(item.id.clone()));
         Ok(lists)
     }
+}
+
+/// Parses `musicToplist.ToplistInfoServer/GetAll` into a flat chart catalog.
+pub fn parse_chart_catalog(value: &Value) -> Vec<ChartMeta> {
+    let mut out = Vec::new();
+    let groups = value
+        .get("topList")
+        .and_then(|item| item.get("data"))
+        .and_then(|item| item.get("group"))
+        .and_then(Value::as_array);
+    let Some(groups) = groups else {
+        return out;
+    };
+    for group in groups {
+        let group_name = group
+            .get("groupName")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let Some(items) = group.get("toplist").and_then(Value::as_array) else {
+            continue;
+        };
+        for item in items {
+            // MV 榜 (recType 10010) 返回的是 MV 而不是歌曲，无法按单曲下载。
+            if item.get("recType").and_then(Value::as_u64) == Some(10010) {
+                continue;
+            }
+            let Some(id) = item.get("topId").and_then(|value| {
+                value
+                    .as_i64()
+                    .map(|number| number.to_string())
+                    .or_else(|| value.as_str().map(ToString::to_string))
+            }) else {
+                continue;
+            };
+            let title = item
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if title.trim().is_empty() {
+                continue;
+            }
+            out.push(ChartMeta {
+                id,
+                title,
+                group: group_name.clone(),
+                update_type: item.get("updateType").and_then(Value::as_u64).unwrap_or(0) as u8,
+                period: item
+                    .get("period")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                update_time: item
+                    .get("updateTime")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                update_tips: item
+                    .get("updateTips")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                subtitle: item
+                    .get("musichallSubtitle")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                total: item.get("totalNum").and_then(Value::as_u64).unwrap_or(0) as u32,
+                cover_url: item
+                    .get("headPicUrl")
+                    .or_else(|| item.get("frontPicUrl"))
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+            });
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -892,6 +1122,97 @@ mod tests {
         assert_eq!(lists[1].id, "202");
         assert!(lists[1].subscribed);
         assert_eq!(lists[1].creator, "别人");
+    }
+
+    #[test]
+    fn parses_chart_catalog_with_issue_and_size() {
+        let value = json!({
+            "code": 0,
+            "topList": {"data": {"group": [{
+                "groupName": "巅峰榜",
+                "toplist": [
+                    {"topId": 26, "title": "热歌榜", "updateType": 1, "period": "2026-12-15",
+                     "updateTime": "2026-12-15", "updateTips": "每日更新", "totalNum": 300,
+                     "headPicUrl": "https://x/a.jpg", "musichallSubtitle": "_20首歌新上榜"},
+                    {"topId": 62, "title": "飙升榜", "updateType": 1, "period": "2026-12-14",
+                     "updateTime": "2026-12-14", "totalNum": 100}
+                ]
+            }]}}
+        });
+        let catalog = parse_chart_catalog(&value);
+        assert_eq!(catalog.len(), 2);
+        assert_eq!(catalog[0].id, "26");
+        assert_eq!(catalog[0].title, "热歌榜");
+        assert_eq!(catalog[0].issue_key(), "2026-12-15");
+        assert_eq!(catalog[0].total, 300);
+        assert!(catalog[0].is_daily());
+        assert_eq!(catalog[0].frequency_label(), "每日更新");
+        assert_eq!(catalog[0].subtitle, "_20首歌新上榜");
+        assert_eq!(catalog[1].issue_key(), "2026-12-14");
+    }
+
+    #[tokio::test]
+    async fn chart_detail_reads_full_issue_from_musicu() {
+        let provider = provider(vec![(
+            "musicu.fcg",
+            json!({
+                "code": 0,
+                "detail": {
+                    "code": 0,
+                    "data": {
+                        "data": {
+                            "topId": 26,
+                            "title": "热歌榜",
+                            "period": "2026-12-15",
+                            "updateTime": "2026-12-15",
+                            "updateTips": "每日更新",
+                            "totalNum": 2,
+                            "headPicUrl": "https://x/a.jpg",
+                            "song": [
+                                {"rank": 1, "songId": 101, "title": "A", "singerName": "S", "cover": "https://x/c.jpg"},
+                                {"rank": 2, "songId": 102, "title": "B", "singerName": "T"}
+                            ]
+                        },
+                        "songInfoList": [
+                            {"mid": "m1", "name": "A", "singer": [{"name": "S"}], "album": {"name": "Al", "mid": "am"}, "interval": 200},
+                            {"mid": "m2", "name": "B", "singer": [{"name": "T"}], "interval": 180}
+                        ]
+                    }
+                }
+            }),
+        )]);
+        let playlist = provider.playlist_detail("26", None).await.unwrap();
+        assert_eq!(playlist.name, "QQ 音乐热歌榜");
+        assert_eq!(playlist.track_count, 2);
+        assert_eq!(playlist.tracks[0].id, "m1");
+        assert_eq!(playlist.tracks[0].track_no, 1);
+        assert_eq!(playlist.tracks[1].track_no, 2);
+        assert!(playlist.description.contains("2026-12-15 期"));
+        assert_eq!(playlist.cover_url.as_deref(), Some("https://x/a.jpg"));
+    }
+
+    #[tokio::test]
+    async fn chart_detail_falls_back_to_ranked_song_rows() {
+        let provider = provider(vec![(
+            "musicu.fcg",
+            json!({
+                "code": 0,
+                "detail": {"data": {"data": {
+                    "title": "飙升榜",
+                    "period": "2026-12-14",
+                    "totalNum": 1,
+                    "song": [{"rank": 1, "songId": 9001, "title": "只上榜", "singerName": "某人", "cover": "https://x/z.jpg"}]
+                }, "songInfoList": []}}
+            }),
+        )]);
+        let playlist = provider.playlist_detail("62", None).await.unwrap();
+        assert_eq!(playlist.name, "QQ 音乐飙升榜");
+        assert_eq!(playlist.tracks.len(), 1);
+        assert_eq!(playlist.tracks[0].id, "9001");
+        assert_eq!(
+            playlist.tracks[0].cover_url.as_deref(),
+            Some("https://x/z.jpg")
+        );
     }
 
     #[test]

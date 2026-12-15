@@ -3,6 +3,8 @@
 这个目录是 Flux Music 的 fnOS 原生二进制安装包，不再使用 Docker 镜像。包内包含：
 
 - `app/flux_music`：Linux 目标架构的 release 二进制
+- `app/ffmpeg`：1.0.30 起内置的裁剪版静态 ffmpeg，用于官方 App 服务端转码
+- `app/ffmpeg-LICENSE.txt`：内置 FFmpeg 的 LGPL 许可证
 - `app/ui/`：桌面图标和入口配置
 - `cmd/`：fnOS 生命周期脚本
 - `config/`：权限与共享目录声明
@@ -25,14 +27,18 @@ fnOS 的 `manifest.platform` 使用 `x86` / `arm`，不是 Docker 的 `amd64` / 
 # 以 x86_64 为例；ARM64 用 aarch64-unknown-linux-gnu 的 release 二进制
 cargo build --release --locked
 
+# 内置 ffmpeg 需要与目标架构一致；x86 包使用 deploy/fnos/build_ffmpeg.sh 的产物
 python3 deploy/fnos/build.py \
   --binary target/release/flux_music \
   --platform x86 \
-  --version 1.0.17 \
+  --version 1.0.32 \
+  --ffmpeg dist/fnos/ffmpeg-static-x86 \
   --fnpack /usr/local/bin/fnpack
 ```
 
-`build.py` 会检查必需文件、JSON、脚本 shebang，并把文本文件的 CRLF 归一化为 LF。输出在 `dist/fnos/`。
+`build.py` 会检查必需文件、JSON、脚本 shebang，并把文本文件的 CRLF 归一化为 LF。输出在 `dist/fnos/`。不传 `--ffmpeg` 时默认查找 `dist/fnos/ffmpeg-static-<platform>`；找不到会打印警告，该包的服务端转码将回落到 NAS 系统 ffmpeg 或直出播放。
+
+1.0.32 起服务端转码默认 320k AAC；MP3/AAC/OGG 这类 128–320k 有损源直接播放原文件，不再二次转码。官方 App 请求“原始/无损”档位时直接返回源文件流，不再压成 AAC。曲目 `audioSpec.bitrate` 会按文件大小和时长回填真实平均码率，客户端不再退回默认 192k 显示。官方 App 的封面在本地没有 `cover.jpg` / 内嵌图时，会按歌名+歌手到 QQ 音乐公开接口补图，缓存到 `TRIM_PKGVAR/cover-cache`；首次加载需要 NAS 能访问 `c.y.qq.com` 和 `y.gtimg.cn`。
 
 ## GitHub Actions
 
@@ -85,7 +91,29 @@ git push origin v1.0.17
 
 `config.toml` 已包含这些配置的旧安装（包括从旧版本升级）不会触发引导，行为与之前一致。
 
+### 启动页一直显示 503
+
+503 不是服务损坏，而是进程已经监听 3080、但后台初始化还没完成，启动页在自动刷新。1.0.21 起，页面会显示“当前阶段”，例如“读取音乐索引 / 构建音源与下载引擎 / 启动 Web 服务”；音源脚本、默认榜单、历史任务索引和后台任务恢复都移到了后台，不再阻塞 Web 首屏。如果仍然长时间停在某一阶段，可把该阶段文字和 `TRIM_PKGVAR/logs/` 下的日志一起反馈。
+
+如果页面变成“拒绝连接”，说明进程已经退出或被杀，通常是应用被停止、崩溃或端口被占用；在飞牛应用中心重新启动，仍失败则查看日志。
+
 音乐库可以指向飞牛「远程挂载」中的 WebDAV、网盘或 rclone 挂载目录。下载器会先写入本机应用数据目录下的 `download-cache/<任务ID>/`，完成分片合并和标签写入后再顺序复制到音乐库；发布成功后只清理该任务的缓存目录。因此远程盘不需要支持随机 `seek`、`copy_file_range` 或跨文件系统 `rename`。代价是单曲下载期间会额外占用一份本机临时空间，多个任务之间互不影响。
+
+### 远程挂载音乐播放缓存（1.0.20+）
+
+远程挂载网盘的随机读延迟通常比 NAS 本地盘高很多，直接按 Range 出流会让首播和拖动进度条卡顿。1.0.20 新增 `[playback_cache]`：播放时按固定分块（默认 1 MB）读取源文件，读过的块写入 NAS 本地 `library-cache/<key>/data.bin`，同时后台预读后续 4 块；再次播放或回拖时直接命中本地分块。歌单和曲库索引仍保存原始路径，缓存对播放器透明，缓存被淘汰后也能回源，不会出现“歌单指向已删除缓存”的问题。
+
+```toml
+[playback_cache]
+enabled = true
+dir = ""                 # 留空：数据目录/library-cache
+max_size_mb = 2048       # 0 = 不限制；超过后按最久未使用淘汰
+chunk_size_kb = 1024
+read_ahead_chunks = 4
+cache_local_files = false # 只缓存与缓存目录不同设备的远程挂载
+```
+
+缓存目录应放在 NAS 本地磁盘，不要放在网盘挂载目录里；修改目录、分块大小和预读数量后需要重启服务。设置页提供开关、容量、分块、预读和“清空缓存”。第一次播放仍需从网盘读取首块，因此首播延迟取决于网盘本身；缓存命中后的二次播放和拖动会明显更快。
 
 相对路径规则：
 
@@ -105,23 +133,33 @@ git push origin v1.0.17
 从旧版本升级时，`upgrade_callback` 会把已有 `download_root` 迁移成 `var/music_path`，老用户不需要重新配置；全新安装则直接打开 Web，由启动引导完成存储路径与账号密码初始化。
 
 
-> 当前包按 `run-as: package` 运行，不依赖 Docker。目标机需要 fnOS 1.2.x 或更高版本；安装前请确认设备架构与 FPK 后缀匹配（x86 / ARM）。
+> 当前包按 `run-as: root` 运行。这是为了接管官方飞牛音乐卸载后仍残留的 `/var/run/trim_music.socket` 反向代理；不依赖 Docker。目标机需要 fnOS 1.2.x 或更高版本；安装前请确认设备架构与 FPK 后缀匹配（x86 / ARM）。
 
 
 
 
 ## 用官方飞牛音乐 App 连接
 
-本包内置了官方「飞牛音乐」的 `/api/v1/**` 协议，官方手机 App 与桌面客户端可以直接连本服务，不需要安装官方飞牛音乐应用。
+本包内置了官方「飞牛音乐」的 `/music/api/v1/**` 协议，官方手机 App 与桌面客户端可以直接连本服务，不需要安装官方飞牛音乐应用。
 
-1. 确认 `config.toml` 里的 `[fn_music_server] enabled = true`（默认开启）。
+1. 打开「系统设置 → 飞牛音乐服务」，确认开关为“开启”。1.0.19 起可直接在网页里开关，不需要改 `config.toml`；关闭后 `/api/v1/**` 会立即返回 404，手机/桌面客户端断开，Flux 本体不受影响。
 2. 在官方 App 登录页填写：
 
-| 字段 | 填什么 |
+| 场景 | 服务器地址 |
 | --- | --- |
-| 服务器地址 | `http://<NAS_IP>:3080`（`http://<NAS_IP>:3080/music` 也可以） |
+| 只填 FN ID（推荐，1.0.20+） | 在 App 里选「FN ID」并填 `<FN ID>`，由飞牛原生端解析到 NAS 的 `/music` 入口 |
+| 局域网 | `http://<NAS_IP>:3080`（`http://<NAS_IP>:3080/music` 也可以） |
+| FN Connect（路径） | `https://<FN ID>.5ddd.cn/music` |
 | 账号 / 密码 | 与 `config.toml` 的 `[auth]` 一致 |
+
+不要填写 `https://flux-music.<FN ID>.5ddd.cn` 这类子域，飞牛 FN Connect 默认只提供 `<FN ID>.5ddd.cn` 主域，Flux 不单独申请子域证书。
 
 3. 登录后即可浏览曲库、播放、建歌单。
 
-飞牛系统上还可以在 `[fn_music_server]` 里开启 `nas_oauth = true` 并填写 `nas_base_url`，让官方 App 的「NAS 账号一键登录」也可用。
+1.0.22 起兼容层补齐了官方 App 实际使用的 `folder-view/list`、`folder-view/playable-tracks`、`folder-view/add-to-playlist` 目录接口，并在 `sys/config` 中开启 `folderView` 和 `lyric`；曲目/专辑返回真实 `coverId`，封面接口读取下载目录的 `cover.jpg` 或音频内嵌图，歌词接口读取 `.lrc` 或内嵌歌词。歌单曲目按标题+歌手匹配本地索引，导入歌单不会再显示为空。
+
+FN Connect 只代理飞牛 Web 入口（5666），不会直接开放 3080。官方飞牛音乐安装时会把 nginx 的 `/music` 反向代理到 `/var/run/trim_music.socket`；卸载官方应用后这条 nginx location 通常不会自动删除，`5666/music` 就会一直返回 502。1.0.23 起 Flux 以 root 运行并主动监听同一个 `/var/run/trim_music.socket`，复用这条已有 location，让官方 App 只填 FN ID 时解析到的 `/music` 直接落到 Flux，不需要额外 `/flux-music` 前缀。
+
+升级后如果 `http://<NAS_IP>:5666/music` 仍返回 502，按顺序检查：官方「飞牛音乐」已卸载；FPK 的 `config/privilege` 是 `run-as: root`；Flux 日志里有“fnOS /music 兼容入口已监听”。然后到飞牛「远程访问」启用 FN Connect 并绑定当前设备，FN ID 才能从公网解析到这台 NAS。局域网不受 FN Connect 影响，仍可直接填 3080。
+
+可以在「系统设置 → 飞牛音乐服务」的“手机端访问地址”里保存实际可用的地址，页面会把它显示为手机端连接地址。飞牛系统上还可以开启 `nas_oauth = true` 并填写 `nas_base_url`（外网时填 FN Connect 主域名 `https://<FN ID>.5ddd.cn`），让官方 App 的「NAS 账号一键登录」也可用。

@@ -75,6 +75,22 @@ user_agents = [
 ]
 max_redirects = 8
 
+[playback_cache]
+# 音乐库文件的本地分块播放缓存。音乐放在飞牛远程挂载的网盘上时，
+# 开启后第一次播放会把读到的分块缓存到 NAS 本地磁盘，并预读后续分块，
+# 第二次播放/拖动进度条直接命中本地缓存，明显减少卡顿。
+enabled = true
+# 缓存目录；留空使用数据目录下的 library-cache
+dir = ""
+# 缓存总上限（MB），0 表示不限制；超过后按最久未使用淘汰
+max_size_mb = 2048
+# 每个分块大小（KB）
+chunk_size_kb = 1024
+# 播放一个分块后预读多少个分块
+read_ahead_chunks = 4
+# 是否也缓存 NAS 本地磁盘上的音乐（默认只缓存远程挂载）
+cache_local_files = false
+
 [fn_music]
 # 飞牛音乐歌单同步。飞牛不会自动扫描 .m3u，启用后通过其 /music/api/v1 创建并更新歌单。
 # 运行在飞牛系统时，host_url 留空会自动使用本机 http://127.0.0.1:5666。
@@ -101,5 +117,8 @@ nas_accountsrv_socket = "/var/run/trim.accountsrv.sock"
 nas_base_url = ""
 nas_redirect_uri = ""
 server_name = "Flux Music"
+# 手机端访问本服务使用的地址（FN Connect / DDNS / 反向代理）。
+# 留空时客户端直接使用它填入的服务器地址。
+public_url = ""
 # 是否强制校验官方客户端的 authx 签名（官方服务端默认不强制）
 verify_signature = false

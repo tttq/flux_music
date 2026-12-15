@@ -124,8 +124,34 @@ pub fn resolve_paths(
 pub fn ensure_paths_ready(
     paths: &crate::config::app_config::ResolvedPaths,
 ) -> Result<Vec<PathBuf>> {
+    ensure_paths(paths, false)
+}
+
+/// Like [`ensure_paths_ready`], but also creates and write-tests the music
+/// library. Only use this when the user explicitly saves a new configuration;
+/// startup must not touch a remote mount synchronously.
+pub fn ensure_all_paths_ready(
+    paths: &crate::config::app_config::ResolvedPaths,
+) -> Result<Vec<PathBuf>> {
+    ensure_paths(paths, true)
+}
+
+fn ensure_paths(
+    paths: &crate::config::app_config::ResolvedPaths,
+    check_library: bool,
+) -> Result<Vec<PathBuf>> {
     let mut created = Vec::new();
-    for dir in paths.all_dirs() {
+    let mut dirs = vec![
+        paths.temp_dir.as_path(),
+        paths.download_cache_dir.as_path(),
+        paths.data_dir.as_path(),
+        paths.source_cache_dir.as_path(),
+        paths.log_dir.as_path(),
+    ];
+    if check_library {
+        dirs.push(paths.download_root.as_path());
+    }
+    for dir in dirs {
         if !dir.exists() {
             std::fs::create_dir_all(dir).map_err(|error| {
                 AppError::config(format!("无法创建目录 {}：{error}", dir.display()))

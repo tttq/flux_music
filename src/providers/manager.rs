@@ -15,7 +15,7 @@ use parking_lot::{Mutex, RwLock};
 
 use crate::{
     core::{
-        track::normalize_for_match, AccountProfile, LyricInfo, MusicPlatform, Playlist,
+        track::normalize_for_match, AccountProfile, ChartMeta, LyricInfo, MusicPlatform, Playlist,
         PlaylistSummary, Quality, StreamInfo, Track,
     },
     error::{AppError, Result},
@@ -1151,8 +1151,9 @@ impl ProviderManager {
         platform: MusicPlatform,
         chart_name: &str,
     ) -> Result<Vec<Track>> {
+        let chart_name = chart_name.trim();
         if platform == MusicPlatform::Netease {
-            let id = match chart_name.trim() {
+            let id = match chart_name {
                 "新歌榜" => Some("3779629"),
                 "飙升榜" => Some("19723756"),
                 "原创榜" => Some("2884035"),
@@ -1166,7 +1167,67 @@ impl ProviderManager {
                 return Ok(self.playlist_detail(platform, id).await?.tracks);
             }
         }
+        if platform == MusicPlatform::QQMusic {
+            // QQ 榜单不是普通歌单：热歌 26 / 新歌 27 / 飙升 62 / 流行指数 4，
+            // 另有地区榜、特色榜等固定 topId。以前这里直接回退到搜索
+            // “热歌榜”三个字，下载到的当然不是榜单歌曲。
+            let name = chart_name
+                .strip_prefix("QQ 音乐")
+                .or_else(|| chart_name.strip_prefix("QQ音乐"))
+                .unwrap_or(chart_name)
+                .trim();
+            let id = match name {
+                "热歌榜" | "热歌" | "" => Some("26"),
+                "新歌榜" | "新歌" => Some("27"),
+                "飙升榜" | "飙升" => Some("62"),
+                "流行指数榜" | "流行榜" | "流行指数" => Some("4"),
+                "听歌识曲榜" | "听歌识曲" => Some("67"),
+                "内地榜" => Some("5"),
+                "香港地区榜" | "香港榜" => Some("59"),
+                "台湾地区榜" | "台湾榜" => Some("61"),
+                "欧美榜" => Some("3"),
+                "韩国榜" => Some("16"),
+                "日本榜" => Some("17"),
+                "说唱榜" => Some("58"),
+                "电音榜" => Some("57"),
+                "游戏音乐榜" => Some("73"),
+                "动漫音乐榜" => Some("72"),
+                "影视金曲榜" => Some("29"),
+                "综艺新歌榜" => Some("64"),
+                "国风热歌榜" | "国风榜" => Some("65"),
+                "K歌金曲榜" => Some("36"),
+                "抖音热歌榜" => Some("60"),
+                "DJ舞曲榜" => Some("63"),
+                "网络歌曲榜" => Some("28"),
+                "美国公告牌榜" | "Billboard榜" => Some("108"),
+                "韩国Melon榜" | "Melon榜" => Some("129"),
+                "英国UK榜" | "UK榜" => Some("107"),
+                "日本公信榜" | "Oricon榜" => Some("105"),
+                "JOOX本地热播榜" => Some("126"),
+                "香港TVB劲歌金榜" => Some("130"),
+                "台湾KKBOX榜" | "KKBOX榜" => Some("127"),
+                other if crate::core::is_qq_toplist(other) => Some(other),
+                _ => None,
+            };
+            if let Some(id) = id {
+                return Ok(self.playlist_detail(platform, id).await?.tracks);
+            }
+        }
         self.search(platform, chart_name, 1, 100).await
+    }
+
+    /// Current issue (`period` / `updateTime`) of every official chart.
+    pub async fn chart_catalog(&self, platform: MusicPlatform) -> Result<Vec<ChartMeta>> {
+        let provider = self
+            .official_provider(platform)
+            .ok_or_else(|| AppError::Unsupported(format!("{} 不支持榜单目录", platform.label())))?;
+        let lease = self.acquire(platform).await;
+        self.throttle().await;
+        let catalog = provider
+            .chart_catalog(lease.as_ref().map(|item| item.cookie.as_str()))
+            .await?;
+        self.report_success(&lease).await;
+        Ok(catalog)
     }
 }
 

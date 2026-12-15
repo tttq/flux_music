@@ -116,6 +116,23 @@ def build(args: argparse.Namespace) -> Path:
 
     shutil.copy2(binary, stage / "app" / "flux_music")
     os.chmod(stage / "app" / "flux_music", 0o755)
+
+    # 官方 App 的服务端转码需要 ffmpeg。把裁剪过的静态 ffmpeg 一起放进 FPK，
+    # 安装后不再依赖 NAS 系统里是否装了 ffmpeg。
+    ffmpeg = args.ffmpeg
+    if ffmpeg is None:
+        ffmpeg = PROJECT_ROOT / "dist" / "fnos" / f"ffmpeg-static-{args.platform}"
+    ffmpeg = Path(ffmpeg).resolve()
+    if ffmpeg.is_file():
+        shutil.copy2(ffmpeg, stage / "app" / "ffmpeg")
+        os.chmod(stage / "app" / "ffmpeg", 0o755)
+        license_file = ROOT / "ffmpeg-LICENSE.txt"
+        if license_file.is_file():
+            shutil.copy2(license_file, stage / "app" / "ffmpeg-LICENSE.txt")
+        print(f"Bundled ffmpeg: {ffmpeg}")
+    else:
+        print(f"WARNING: ffmpeg not found at {ffmpeg}; 服务端转码将依赖 NAS 系统 ffmpeg")
+
     for name in (*REQUIRED_CMD, *EXTRA_CMD):
         os.chmod(stage / "cmd" / name, 0o755)
 
@@ -154,6 +171,12 @@ def main() -> int:
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT, help="output directory")
     parser.add_argument("--stage-root", type=Path, default=DEFAULT_STAGE_ROOT, help="staging directory")
     parser.add_argument("--fnpack", default="fnpack", help="fnpack executable/path")
+    parser.add_argument(
+        "--ffmpeg",
+        type=Path,
+        default=None,
+        help="静态 ffmpeg 路径（默认 dist/fnos/ffmpeg-static-<platform>）",
+    )
     args = parser.parse_args()
     if args.version is None:
         args.version = cargo_version()

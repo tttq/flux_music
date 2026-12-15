@@ -1,6 +1,7 @@
 //! Persistence layer backed by SQLite.
 
 pub mod account_repo;
+pub mod chart_sync_repo;
 pub mod db;
 pub mod event_repo;
 pub mod fn_music_repo;
@@ -12,6 +13,7 @@ pub mod settings_repo;
 pub mod task_repo;
 
 pub use account_repo::AccountRepo;
+pub use chart_sync_repo::{ChartSyncRepo, ChartSyncState};
 pub use db::Database;
 pub use event_repo::{EventRecord, EventRepo};
 pub use fn_music_repo::{FnMusicRepo, FnSession};

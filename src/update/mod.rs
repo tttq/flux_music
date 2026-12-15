@@ -996,10 +996,33 @@ impl UpdateService {
 
 /// True when this process is allowed to replace its own binary.
 pub fn self_update_supported() -> bool {
-    if crate::config::fnos::is_running_on_fnos() || running_in_container() {
+    if running_in_container() {
         return false;
     }
-    asset_name().is_some()
+    if asset_name().is_none() {
+        return false;
+    }
+    if crate::config::fnos::is_running_on_fnos() {
+        // The fnOS app center does not expose an upgrade API that preserves
+        // `var/`, so update the binary inside the package and let the package's
+        // own `cmd/main restart` recreate the PID file. Only do this when the
+        // package layout is actually present.
+        return fnos_update_root().is_some();
+    }
+    true
+}
+
+/// Package root (`.../flux-music`) that owns `cmd/main`, either from the
+/// app-center environment or from the running executable's location.
+fn fnos_update_root() -> Option<std::path::PathBuf> {
+    if let Some(root) = crate::config::fnos::package_root() {
+        if root.join("cmd").join("main").is_file() {
+            return Some(root);
+        }
+    }
+    let executable = std::env::current_exe().ok()?;
+    let root = executable.parent()?.parent()?.to_path_buf();
+    root.join("cmd").join("main").is_file().then_some(root)
 }
 
 fn running_in_container() -> bool {
@@ -1106,6 +1129,33 @@ mod platform {
         // Renaming over a running executable is allowed on Unix; the old
         // process keeps its own inode until it exits.
         std::fs::rename(&pending, executable)?;
+
+        // On fnOS the process is supervised by the package's `cmd/main`, which
+        // owns the PID file. Re-exec the binary directly would leave a stale
+        // PID behind, so ask the package script to restart the service instead.
+        if crate::config::fnos::is_running_on_fnos() {
+            if let Some(root) = super::fnos_update_root() {
+                let script = root.join("cmd").join("main");
+                if script.is_file() {
+                    let command_line = format!(
+                        "sleep 2; exec {} restart >> {} 2>&1",
+                        super::shell_quote(&script.to_string_lossy()),
+                        super::shell_quote(&log_path.to_string_lossy())
+                    );
+                    Command::new("sh")
+                        .arg("-c")
+                        .arg(command_line)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                        .map_err(|error| {
+                            AppError::internal(format!("启动 fnOS 重启脚本失败：{error}"))
+                        })?;
+                    return Ok(());
+                }
+            }
+        }
 
         let mut command_line = format!(
             "sleep 2; exec {}",

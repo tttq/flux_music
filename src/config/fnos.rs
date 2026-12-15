@@ -31,6 +31,17 @@ pub fn is_running_on_fnos() -> bool {
         .unwrap_or(false)
 }
 
+/// Root directory of the installed fnOS package. `TRIM_APPDEST` points at the
+/// package's `target` directory, whose parent holds `cmd/main` and `manifest`.
+pub fn package_root() -> Option<PathBuf> {
+    let dest = env::var_os("TRIM_APPDEST")?;
+    let dest = Path::new(&dest);
+    if dest.as_os_str().is_empty() {
+        return None;
+    }
+    dest.parent().map(Path::to_path_buf)
+}
+
 /// The shared library directory created by the fnOS package's `config/resource`
 /// declaration. Used as the suggested value on the first-run setup page.
 pub fn default_share_root() -> Option<PathBuf> {

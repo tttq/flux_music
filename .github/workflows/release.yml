@@ -75,7 +75,10 @@ jobs:
             raw_asset: flux_music-macos-x86_64
             fnos_platform: ""
             cross: false
-          - os: macos-15
+          # Build the arm64 binary on the Intel runner as well: GitHub's hosted
+          # macOS arm64 pool is frequently at capacity and queued jobs get
+          # cancelled after 15 minutes. Xcode's clang cross-compiles both slices.
+          - os: macos-15-intel
             target: aarch64-apple-darwin
             binary: flux_music
             artifact: flux_music-macos-aarch64

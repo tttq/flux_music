@@ -232,11 +232,10 @@ impl AppState {
             .await?,
         );
 
-        let playlists = Arc::new(PlaylistService::new(
-            playlist_repo.clone(),
-            providers.clone(),
-            accounts.clone(),
-        ));
+        let playlists = Arc::new(
+            PlaylistService::new(playlist_repo.clone(), providers.clone(), accounts.clone())
+                .with_playlist_files(playlist_files.clone()),
+        );
         let fn_music = Arc::new(FnMusicService::new(
             config.clone(),
             playlist_repo,
@@ -289,6 +288,7 @@ impl AppState {
             providers.clone(),
             engine.clone(),
             source_service.clone(),
+            playlists.clone(),
         ));
         let cron = Arc::new(CronEngine::new(schedule_repo.clone(), executor).await?);
 

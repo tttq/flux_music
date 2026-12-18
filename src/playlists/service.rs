@@ -8,13 +8,25 @@ use std::{
 use crate::{
     accounts::service::AccountService,
     core::{
-        merge_csv_track, parse_netease_csv, parse_playlist_refs, MusicPlatform, Playlist,
-        PlaylistOrigin, SavedPlaylist,
+        merge_csv_track, merge_daily_history, parse_netease_csv, parse_playlist_refs,
+        MusicPlatform, Playlist, PlaylistOrigin, SavedPlaylist, Track, DAILY_HISTORY_LIMIT,
     },
     error::{AppError, Result},
+    library::PlaylistFiles,
     providers::manager::ProviderManager,
     storage::playlist_repo::PlaylistRepo,
 };
+
+/// Result of refreshing the persistent daily-recommendation playlists.
+#[derive(Debug, Clone)]
+pub struct DailyRecommendUpdate {
+    /// The playlist that now holds the newest issue.
+    pub playlist: SavedPlaylist,
+    /// The archive playlist, when there was something to archive.
+    pub history: Option<SavedPlaylist>,
+    /// Songs newly appended to the archive.
+    pub archived: u32,
+}
 
 #[derive(Debug, Clone)]
 pub struct RefreshReport {
@@ -43,6 +55,9 @@ pub struct PlaylistService {
     repo: PlaylistRepo,
     providers: Arc<ProviderManager>,
     accounts: Arc<AccountService>,
+    /// Optional hook so playlist changes also refresh the generated `.m3u`
+    /// files immediately, even when no download completes.
+    playlist_files: Option<Arc<PlaylistFiles>>,
 }
 
 impl PlaylistService {
@@ -55,7 +70,13 @@ impl PlaylistService {
             repo,
             providers,
             accounts,
+            playlist_files: None,
         }
+    }
+
+    pub fn with_playlist_files(mut self, files: Arc<PlaylistFiles>) -> Self {
+        self.playlist_files = Some(files);
+        self
     }
 
     pub async fn list(
@@ -143,6 +164,138 @@ impl PlaylistService {
             updated_at: now,
         };
         self.repo.upsert(&saved).await
+    }
+
+    /// Keeps daily recommendations in two stable local playlists: the daily
+    /// one always holds the newest issue, and every previous issue is appended
+    /// to the archive. Re-running the task never creates another playlist.
+    pub async fn sync_daily_recommend(
+        &self,
+        platform: MusicPlatform,
+        playlist_name: &str,
+        history_name: &str,
+        tracks: Vec<Track>,
+    ) -> Result<DailyRecommendUpdate> {
+        if tracks.is_empty() {
+            return Err(AppError::bad_request("每日推荐没有歌曲，保留上一期歌单"));
+        }
+        let daily_remote_id = daily_recommend_remote_id(playlist_name);
+        let history_remote_id = daily_recommend_history_remote_id(playlist_name);
+        let existing_daily = self
+            .repo
+            .find_unique(platform, &daily_remote_id, PlaylistOrigin::Imported, "")
+            .await?;
+        let existing_history = self
+            .repo
+            .find_unique(platform, &history_remote_id, PlaylistOrigin::Imported, "")
+            .await?;
+
+        let previous = existing_daily
+            .as_ref()
+            .map(|playlist| playlist.tracks.clone())
+            .unwrap_or_default();
+        let archived_tracks = existing_history
+            .as_ref()
+            .map(|playlist| playlist.tracks.clone())
+            .unwrap_or_default();
+        let existing_keys = archived_tracks
+            .iter()
+            .map(Track::match_key)
+            .collect::<HashSet<_>>();
+        let mut new_keys = HashSet::new();
+        for track in &previous {
+            let key = track.match_key();
+            if !existing_keys.contains(&key) {
+                new_keys.insert(key);
+            }
+        }
+        let archived = new_keys.len().min(DAILY_HISTORY_LIMIT) as u32;
+        let merged = merge_daily_history(&previous, &archived_tracks, DAILY_HISTORY_LIMIT);
+
+        let now = chrono::Local::now();
+        let history = if merged.is_empty() {
+            existing_history
+        } else {
+            let mut history = existing_history.unwrap_or_else(|| SavedPlaylist {
+                id: uuid::Uuid::new_v4().to_string(),
+                platform,
+                remote_id: history_remote_id.clone(),
+                name: history_name.to_string(),
+                cover_url: None,
+                creator: "Flux Music 每日推荐".to_string(),
+                description: String::new(),
+                track_count: 0,
+                origin: PlaylistOrigin::Imported,
+                account_id: String::new(),
+                subscribed: false,
+                tracks: Vec::new(),
+                last_synced_at: None,
+                created_at: now,
+                updated_at: now,
+            });
+            if history.cover_url.is_none() {
+                history.cover_url = merged.first().and_then(|track| track.cover_url.clone());
+            }
+            history.name = history_name.to_string();
+            history.description = format!(
+                "每日推荐历史归档 · 共 {} 首，最近归档 {}",
+                merged.len(),
+                now.format("%Y-%m-%d")
+            );
+            history.track_count = merged.len() as u32;
+            history.tracks = merged;
+            history.last_synced_at = Some(now);
+            history.updated_at = now;
+            Some(self.repo.upsert(&history).await?)
+        };
+
+        let cover = tracks.first().and_then(|track| track.cover_url.clone());
+        let archive_note = if history.is_some() {
+            format!("；往期歌曲归档在《{history_name}》")
+        } else {
+            String::new()
+        };
+        let mut daily = existing_daily.unwrap_or_else(|| SavedPlaylist {
+            id: uuid::Uuid::new_v4().to_string(),
+            platform,
+            remote_id: daily_remote_id,
+            name: playlist_name.to_string(),
+            cover_url: None,
+            creator: "Flux Music 每日推荐".to_string(),
+            description: String::new(),
+            track_count: 0,
+            origin: PlaylistOrigin::Imported,
+            account_id: String::new(),
+            subscribed: false,
+            tracks: Vec::new(),
+            last_synced_at: None,
+            created_at: now,
+            updated_at: now,
+        });
+        daily.name = playlist_name.to_string();
+        if cover.is_some() {
+            daily.cover_url = cover;
+        }
+        daily.description = format!(
+            "每日推荐最新一期 · {} 更新，共 {} 首{}",
+            now.format("%Y-%m-%d %H:%M"),
+            tracks.len(),
+            archive_note
+        );
+        daily.track_count = tracks.len() as u32;
+        daily.tracks = tracks;
+        daily.last_synced_at = Some(now);
+        daily.updated_at = now;
+        let playlist = self.repo.upsert(&daily).await?;
+
+        if let Some(files) = &self.playlist_files {
+            files.notify_change();
+        }
+        Ok(DailyRecommendUpdate {
+            playlist,
+            history,
+            archived,
+        })
     }
 
     /// Copies an account playlist into the local collection. The copy is a
@@ -496,5 +649,100 @@ impl PlaylistService {
             ));
         }
         self.repo.delete(id).await
+    }
+}
+
+/// Stable remote ids keep the generated daily playlists unique per library.
+/// Using the playlist name (instead of the schedule task id) means a deleted
+/// and re-created task updates the same row instead of adding another one.
+fn daily_recommend_remote_id(playlist_name: &str) -> String {
+    format!("daily-recommend:{playlist_name}")
+}
+
+fn daily_recommend_history_remote_id(playlist_name: &str) -> String {
+    format!("daily-recommend-history:{playlist_name}")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::{
+        accounts::{service::AccountService, Encryptor},
+        storage::{account_repo::AccountRepo, db::Database, playlist_repo::PlaylistRepo},
+    };
+
+    async fn test_service() -> (PlaylistService, PlaylistRepo) {
+        let db = Database::connect_memory().await.unwrap();
+        let repo = PlaylistRepo::new(db.clone());
+        let providers = Arc::new(ProviderManager::new(vec![], None, Duration::ZERO));
+        let accounts = Arc::new(AccountService::new(
+            AccountRepo::new(db),
+            Encryptor::new("test-key").unwrap(),
+        ));
+        (
+            PlaylistService::new(repo.clone(), providers, accounts),
+            repo,
+        )
+    }
+
+    fn tracks(prefix: &str, count: u32) -> Vec<Track> {
+        (1..=count)
+            .map(|index| {
+                Track::new(
+                    format!("{prefix}-{index}"),
+                    MusicPlatform::Netease,
+                    format!("{prefix} 歌曲 {index}"),
+                    "歌手",
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn daily_recommend_reuses_one_playlist_and_archives_previous_issues() {
+        let (service, repo) = test_service().await;
+        let name = "每日推荐 · 网易云音乐";
+        let history = "每日推荐历史 · 网易云音乐";
+
+        let first = service
+            .sync_daily_recommend(MusicPlatform::Netease, name, history, tracks("第一期", 2))
+            .await
+            .unwrap();
+        assert_eq!(first.playlist.track_count, 2);
+        assert!(first.history.is_none());
+
+        let second = service
+            .sync_daily_recommend(MusicPlatform::Netease, name, history, tracks("第二期", 3))
+            .await
+            .unwrap();
+        assert_eq!(second.playlist.track_count, 3);
+        assert_eq!(second.archived, 2);
+        assert_eq!(second.history.as_ref().unwrap().tracks.len(), 2);
+
+        let third = service
+            .sync_daily_recommend(MusicPlatform::Netease, name, history, tracks("第三期", 1))
+            .await
+            .unwrap();
+        assert_eq!(third.playlist.track_count, 1);
+        assert_eq!(third.archived, 3);
+        let history_tracks = &third.history.as_ref().unwrap().tracks;
+        assert_eq!(history_tracks.len(), 5);
+        assert!(history_tracks[0].title.starts_with("第二期"));
+
+        let daily = repo
+            .find_unique(
+                MusicPlatform::Netease,
+                "daily-recommend:每日推荐 · 网易云音乐",
+                PlaylistOrigin::Imported,
+                "",
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(daily.id, first.playlist.id);
+        let all = repo.list(PlaylistOrigin::Imported, None, 20).await.unwrap();
+        assert_eq!(all.len(), 2, "only the daily and history playlists exist");
     }
 }

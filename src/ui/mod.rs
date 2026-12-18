@@ -52,6 +52,7 @@ pub fn router(state: AppState) -> Router {
         .route(playlists::refresh)
         .route(playlists::import)
         .route(playlists::import_csv)
+        .route(playlists::add_chart)
         .route(playlists::detail)
         .route(playlists::export_m3u8)
         .route(playlists::sync_fnmusic)

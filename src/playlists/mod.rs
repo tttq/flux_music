@@ -2,4 +2,6 @@
 
 pub mod service;
 
-pub use service::{CsvImportReport, ImportReport, PlaylistService, RefreshReport};
+pub use service::{
+    CsvImportReport, DailyRecommendUpdate, ImportReport, PlaylistService, RefreshReport,
+};

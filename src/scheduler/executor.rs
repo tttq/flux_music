@@ -7,6 +7,7 @@ use crate::{
     core::{parse_playlist_refs, PlaylistRef, ScheduleTask, TaskKind, Track},
     download_engine::{DownloadEngine, EnqueueOptions},
     error::{AppError, Result},
+    playlists::PlaylistService,
     providers::manager::ProviderManager,
     scheduler::source_service::SourceService,
 };
@@ -24,6 +25,7 @@ pub struct TaskExecutor {
     providers: Arc<ProviderManager>,
     engine: Arc<DownloadEngine>,
     sources: Arc<SourceService>,
+    playlists: Arc<PlaylistService>,
 }
 
 impl std::fmt::Debug for TaskExecutor {
@@ -38,12 +40,14 @@ impl TaskExecutor {
         providers: Arc<ProviderManager>,
         engine: Arc<DownloadEngine>,
         sources: Arc<SourceService>,
+        playlists: Arc<PlaylistService>,
     ) -> Self {
         Self {
             config,
             providers,
             engine,
             sources,
+            playlists,
         }
     }
 
@@ -152,14 +156,39 @@ impl TaskExecutor {
 
     async fn daily_recommend(&self, task: &ScheduleTask) -> Result<ExecutionReport> {
         let tracks = self.providers.daily_recommend(task.platform).await?;
+        if tracks.is_empty() {
+            return Ok(ExecutionReport {
+                message: "每日推荐没有返回歌曲，保留上一期歌单".to_string(),
+                ..Default::default()
+            });
+        }
+        // One stable playlist holds the newest issue; the previous issue is
+        // appended to its archive playlist instead of leaving a new playlist
+        // behind on every run.
+        let playlist_name = task.daily_playlist_name();
+        let history_name = task.daily_history_name();
+        let update = self
+            .playlists
+            .sync_daily_recommend(task.platform, &playlist_name, &history_name, tracks.clone())
+            .await?;
         let dir = self.base_dir(task)?;
-        self.enqueue(
-            task,
-            tracks,
-            &format!("每日推荐 · {}", task.platform.label()),
-            dir,
-        )
-        .await
+        let mut report = self.enqueue(task, tracks, &playlist_name, dir).await?;
+        let mut message = format!(
+            "{}；《{}》已更新为最新一期",
+            report.message, update.playlist.name
+        );
+        if let Some(history) = &update.history {
+            if update.archived > 0 {
+                message.push_str(&format!(
+                    "，往期 {} 首已归档到《{}》",
+                    update.archived, history.name
+                ));
+            } else {
+                message.push_str(&format!("，往期歌曲归档在《{}》", history.name));
+            }
+        }
+        report.message = message;
+        Ok(report)
     }
 
     async fn chart(&self, task: &ScheduleTask) -> Result<ExecutionReport> {

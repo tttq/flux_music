@@ -36,8 +36,8 @@ pub const QQ_DEFAULT_CHARTS: &[(&str, &str, &str)] = &[
 /// the ordinary playlist endpoint. Keeping the full set here lets a chart the
 /// user adds later (说唱榜、国风热歌榜 等) be opened like any other playlist.
 pub const QQ_TOPLIST_IDS: &[&str] = &[
-    "4", "5", "16", "17", "26", "27", "28", "29", "36", "57", "58", "59", "60", "61", "62", "63",
-    "64", "65", "67", "72", "73", "105", "107", "108", "126", "127", "129", "130", "201",
+    "3", "4", "5", "16", "17", "26", "27", "28", "29", "36", "57", "58", "59", "60", "61", "62",
+    "63", "64", "65", "67", "72", "73", "105", "107", "108", "126", "127", "129", "130", "201",
 ];
 
 pub fn qq_chart_order(platform: MusicPlatform, remote_id: &str) -> Option<usize> {
@@ -53,6 +53,29 @@ pub fn qq_chart_order(platform: MusicPlatform, remote_id: &str) -> Option<usize>
 /// `playlist_detail` to the chart endpoint.
 pub fn is_qq_toplist(id: &str) -> bool {
     QQ_TOPLIST_IDS.contains(&id.trim())
+}
+
+/// Upper bound for one archived daily-recommendation playlist. The history is
+/// stored as a single JSON column, so an unbounded list would keep growing the
+/// row (and the generated `.m3u`) forever. 5000 songs covers months of issues
+/// while keeping the row small enough for SQLite.
+pub const DAILY_HISTORY_LIMIT: usize = 5_000;
+
+/// Moves the previous daily issue into the history playlist: the latest issue
+/// comes first, already archived songs are skipped, and the result is capped at
+/// `limit`.
+pub fn merge_daily_history(previous: &[Track], history: &[Track], limit: usize) -> Vec<Track> {
+    let mut seen = HashSet::new();
+    let mut merged = Vec::with_capacity(previous.len() + history.len());
+    for track in previous.iter().chain(history.iter()) {
+        if merged.len() >= limit {
+            break;
+        }
+        if seen.insert(track.match_key()) {
+            merged.push(track.clone());
+        }
+    }
+    merged
 }
 
 /// Official chart metadata returned by `musicToplist.ToplistInfoServer/GetAll`.
@@ -482,5 +505,26 @@ mod tests {
         let refs = parse_playlist_refs(text);
         assert_eq!(refs.len(), 3);
         assert_eq!(refs.iter().filter(|item| item.is_ok()).count(), 2);
+    }
+
+    #[test]
+    fn daily_history_keeps_latest_issue_first_and_dedupes() {
+        let previous = vec![
+            Track::new("1", MusicPlatform::Netease, "晴天", "周杰伦"),
+            Track::new("2", MusicPlatform::Netease, "七里香", "周杰伦"),
+            Track::new("1", MusicPlatform::Netease, "晴天", "周杰伦"),
+        ];
+        let history = vec![
+            // Same song as the previous issue, matched by title + artist.
+            Track::new("9", MusicPlatform::Netease, "七里香", "周杰伦"),
+            Track::new("8", MusicPlatform::Netease, "夜曲", "周杰伦"),
+        ];
+        let merged = merge_daily_history(&previous, &history, 10);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].title, "晴天");
+        assert_eq!(merged[1].title, "七里香");
+        assert_eq!(merged[2].title, "夜曲");
+
+        assert!(merge_daily_history(&[previous[0].clone()], &[], 0).is_empty());
     }
 }
